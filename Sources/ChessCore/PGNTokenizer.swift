@@ -280,14 +280,10 @@ public enum PGNParser {
                 // manufacture a new record from a discarded game's comment.
                 // Semicolons end a physical line only outside brace comments;
                 // opening braces inside a brace comment do not nest.
-                for character in (!inBraceComment && line.hasPrefix("%") ? line.prefix(0) : line[...]) {
-                    if inBraceComment {
-                        if character == "}" { inBraceComment = false }
-                    } else if character == "{" {
-                        inBraceComment = true
-                    } else if character == ";" {
-                        break
-                    }
+                if !inBraceComment && line.hasPrefix("%") {
+                    // Escape line in column one outside a comment leaves comment state unchanged.
+                } else {
+                    inBraceComment = PGNLexical.advanceBraceComment(inBraceComment, across: line)
                 }
                 if moveTextOverflow { continue }
                 let separatorBytes = moveTextLines.isEmpty ? 0 : 1
@@ -345,41 +341,19 @@ public enum PGNParser {
         for next in lines[(index + 1)...] {
             let line = next.trimmingCharacters(in: .whitespaces)
             if line.isEmpty || next.hasPrefix("%") || line.hasPrefix(";")
-                || (line.hasPrefix("{") && line.hasSuffix("}") && line.dropFirst().firstIndex(of: "}") == line.index(before: line.endIndex)) { continue }
+                || PGNLexical.isSingleBraceComment(line) { continue }
             return isResult(line) || (line.hasPrefix("[") && line.hasSuffix("]") && isRecordHeaderLine(line))
         }
         return true
     }
 
     private static func nextLineRestartsAtMoveOne(_ lines: [Substring], after index: Int) -> Bool {
-        var inComment = false
-        var variationDepth = 0
+        var state = PGNLexical.LeadingTriviaState()
         for line in lines[(index + 1)...] {
-            if line.hasPrefix("%") { continue }
-            var word = line.drop(while: \.isWhitespace)
-            while !word.isEmpty {
-                if inComment {
-                    guard let end = word.firstIndex(of: "}") else { break }
-                    word = word[word.index(after: end)...].drop(while: \.isWhitespace)
-                    inComment = false
-                } else if word.first == "{" {
-                    inComment = true
-                    word = word.dropFirst()
-                } else if word.first == ";" { break
-                } else if word.first == "(" {
-                    variationDepth += 1
-                    word = word.dropFirst().drop(while: \.isWhitespace)
-                } else if variationDepth > 0 {
-                    if word.first == ")" { variationDepth -= 1 }
-                    word = word.dropFirst().drop(while: \.isWhitespace)
-                } else if word.first == "$" {
-                    let rest = word.dropFirst().drop(while: { $0.isASCII && $0.isNumber })
-                    guard rest.count < word.count - 1 else { return false }
-                    word = rest.drop(while: \.isWhitespace)
-                } else {
-                    if word.hasPrefix("1.") { return word.dropFirst(2).first != "." }
-                    return word.first == "1" && word.dropFirst().first?.isWhitespace == true
-                }
+            switch PGNLexical.scanLeadingTrivia(state, across: line) {
+            case .continueLine(let next): state = next
+            case .restartAtMoveOne: return true
+            case .otherToken: return false
             }
         }
         return false
@@ -408,9 +382,10 @@ public enum PGNParser {
     /// means the comment already open at `start` is never closed.
     private static func closingBraceLine(in lines: [Substring], from start: Int) -> Int? {
         for index in start..<lines.count {
-            for byte in lines[index].utf8 {
-                if byte == UInt8(ascii: "}") { return index }
-                if byte == UInt8(ascii: "{") { return nil }
+            switch PGNLexical.nextBraceDisposition(in: lines[index].utf8) {
+            case .closing?: return index
+            case .opening?: return nil
+            case nil: continue
             }
         }
         return nil

@@ -145,51 +145,21 @@ public final class Game {
     }
 
     private func computeGameState() -> GameState {
-        let moves = allLegalMoves
-        let inCheck = MoveGenerator.isInCheck(position)
-
-        if moves.isEmpty {
-            return inCheck ? .checkmate : .stalemate
-        }
-        // FIDE 9.6.2: 75 moves by each side without a pawn move or capture is
-        // an automatic draw. The 50-move threshold is only claimable (9.3),
-        // exposed separately by `canClaimDrawByFiftyMoveRule`. Checkmate (and
-        // stalemate) takes precedence because no-legal-move states are resolved
-        // above before this automatic threshold.
-        if position.halfmoveClock >= 150 {
-            return .draw
-        }
-        if position.hasInsufficientMaterial {
-            return .insufficientMaterial
-        }
-        if isThreefoldRepetition {
-            return .repetition
-        }
-        return inCheck ? .check : .playing
-    }
-
-    private var isThreefoldRepetition: Bool {
-        let key = position.repetitionKey
-        var count = 1
-        let limit = position.halfmoveClock
-
         // Walk node.positionBefore up the tree. The root node's positionBefore
         // IS startPosition, so exhausting the tree already counts the start
         // position — no post-loop startPosition check (it double-counted the
         // start whenever steps < limit, i.e. any FEN start with a nonzero
         // halfmove clock, declaring .repetition after only two occurrences).
-        var node = currentNode
-        var steps = 0
-        while let n = node, steps < limit {
-            if n.repetitionKey == key {
-                count += 1
-                if count >= 3 { return true }
-            }
-            node = n.parent
-            steps += 1
+        let priorKeys = sequence(state: currentNode) { node -> String? in
+            guard let current = node else { return nil }
+            node = current.parent
+            return current.repetitionKey
         }
-
-        return count >= 3
+        return GameState.adjudicate(
+            position: position,
+            legalMoves: allLegalMoves,
+            priorRepetitionKeys: priorKeys
+        )
     }
 
     // MARK: - Navigation
@@ -508,5 +478,64 @@ public final class Game {
         loadedTags = nil
         bumpTreeMutation()
         return true
+    }
+}
+
+extension GameState {
+    /// Canonical game-state verdict precedence shared by move trees (`Game`)
+    /// and value lines (`PlayLine`):
+    /// 1. Checkmate or stalemate when `legalMoves` is empty
+    /// 2. 75-move automatic draw (`position.halfmoveClock >= 150`, FIDE 9.6.2)
+    /// 3. Insufficient material (`position.hasInsufficientMaterial`)
+    /// 4. Threefold repetition across at most `position.halfmoveClock` prior
+    ///    repetition keys supplied newest-first by `priorRepetitionKeys`
+    /// 5. Check or playing
+    public static func adjudicate<PriorKeys: Sequence>(
+        position: Position,
+        legalMoves: [Move],
+        priorRepetitionKeys: PriorKeys
+    ) -> GameState where PriorKeys.Element == String {
+        let inCheck = MoveGenerator.isInCheck(position)
+        if legalMoves.isEmpty {
+            return inCheck ? .checkmate : .stalemate
+        }
+        // FIDE 9.6.2: 75 moves by each side without a pawn move or capture is
+        // an automatic draw. Checkmate and stalemate take precedence above.
+        if position.halfmoveClock >= 150 {
+            return .draw
+        }
+        if position.hasInsufficientMaterial {
+            return .insufficientMaterial
+        }
+        if isThreefoldRepetition(
+            currentKey: position.repetitionKey,
+            halfmoveClock: position.halfmoveClock,
+            priorRepetitionKeys: priorRepetitionKeys
+        ) {
+            return .repetition
+        }
+        return inCheck ? .check : .playing
+    }
+
+    /// Returns whether `currentKey` has occurred at least 3 times including
+    /// the current position, scanning at most `halfmoveClock` prior keys
+    /// supplied newest-first.
+    public static func isThreefoldRepetition<PriorKeys: Sequence>(
+        currentKey: String,
+        halfmoveClock: Int,
+        priorRepetitionKeys: PriorKeys
+    ) -> Bool where PriorKeys.Element == String {
+        guard halfmoveClock > 0 else { return false }
+        var count = 1
+        var steps = 0
+        for priorKey in priorRepetitionKeys {
+            guard steps < halfmoveClock else { break }
+            if priorKey == currentKey {
+                count += 1
+                if count >= 3 { return true }
+            }
+            steps += 1
+        }
+        return false
     }
 }

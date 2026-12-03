@@ -13,6 +13,25 @@ Published tags are never moved or re-cut.
 
 ## [Unreleased]
 
+## [0.17.5] — 2026-12-02
+
+### Added
+
+- `PGNLexical`: shared PGN lexical line- and byte-scanning helpers
+  (`advanceBraceComment`, `isSingleBraceComment`, `nextBraceDisposition`,
+  `isStrictTagHeaderLine`, `LeadingTriviaState`, `scanLeadingTrivia`) so
+  streaming PGN record splitters and `PGNParser` use one lexical owner.
+- `GameState.adjudicate(position:legalMoves:priorRepetitionKeys:)` and
+  `GameState.isThreefoldRepetition(currentKey:halfmoveClock:priorRepetitionKeys:)`:
+  single FIDE game-state verdict adjudicator shared by move trees (`Game`) and
+  value-type play lines.
+
+### Changed
+
+- `GameTagCodec` (`encode`, `decode`, `decodeOrdered`, `firstValue`) now uses a
+  byte-level ASCII fast path (no carriage return) while preserving the exact
+  Unicode and escape fallback semantics.
+
 ## [0.17.4] — 2026-11-20
 
 ### Changed
