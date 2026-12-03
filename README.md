@@ -50,12 +50,20 @@ may wrap [SwiftStockfish](https://github.com/fianchettochess/SwiftStockfish),
 [SwiftReckless](https://github.com/fianchettochess/SwiftReckless), or another
 UCI backend.
 
+## Requirements
+
+| Requirement | Version / Support |
+|---|---|
+| Swift | 6.0+ (`swift-tools-version: 6.0`, Swift 6 language mode) |
+| Platforms | macOS 10.15+, iOS 13+, tvOS 13+, watchOS 6+, visionOS 1+, Linux, Android (`aarch64-unknown-linux-android28`) |
+| Dependencies | Foundation only |
+
 ## Installation
 
 Add ChessCore to your package dependencies:
 
 ```swift
-.package(url: "https://github.com/fianchettochess/ChessCore.git", .upToNextMinor(from: "0.16.0"))
+.package(url: "https://github.com/fianchettochess/ChessCore.git", .upToNextMinor(from: "0.17.4"))
 ```
 
 Then add `"ChessCore"` to the dependencies of any target that uses it.
