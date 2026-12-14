@@ -206,6 +206,7 @@ public enum PGNParser {
         var inBraceComment = false
         var previousLineWasBlank = false
         var commentClosesOnLine = -1
+        var mainLineTail = MainLineTailState()
 
         // stdlib split (Substrings share the parent buffer) instead of
         // Foundation `components(separatedBy: .newlines)` (a String copy per
@@ -237,7 +238,7 @@ public enum PGNParser {
 
             if !inBraceComment && trimmed.hasPrefix("[") && trimmed.hasSuffix("]")
                 && ((moveTextLines.isEmpty && !moveTextOverflow) || previousLineWasBlank
-                    || isRecordHeaderLine(trimmed) || endsWithResult(moveTextLines)
+                    || isRecordHeaderLine(trimmed) || mainLineTail.endsWithResult
                     || nextLineIsHeaderOrEOF(lines, after: lineIndex)
                     || nextLineRestartsAtMoveOne(lines, after: lineIndex)) {
                 if !moveTextLines.isEmpty || moveTextOverflow {
@@ -260,6 +261,7 @@ public enum PGNParser {
                     moveTextLines.removeAll(keepingCapacity: true)
                     moveTextByteCount = 0
                     moveTextOverflow = false
+                    mainLineTail = MainLineTailState()
                 }
                 let pairs = parseTags(trimmed)
                 for (key, value) in pairs {
@@ -292,10 +294,12 @@ public enum PGNParser {
                     moveTextOverflow = true
                     moveTextLines.removeAll(keepingCapacity: false)
                     moveTextByteCount = 0
+                    mainLineTail = MainLineTailState()
                     continue
                 }
                 moveTextLines.append(String(line))
                 moveTextByteCount += separatorBytes + nextLineBytes
+                mainLineTail.advance(across: line)
             }
         }
 
@@ -326,15 +330,76 @@ public enum PGNParser {
                               firstRecordSkipped: firstRecordSkipped)
     }
 
-    private static func endsWithResult(_ lines: [String]) -> Bool {
-        let scanned = scan(lines.joined(separator: "\n"))
-        guard let word = scanned.lastMainLineWord else { return false }
-        var normalized = word
-        let trailingPunctuation = CharacterSet.punctuationCharacters.subtracting(CharacterSet(charactersIn: "-/*½"))
-        while let last = normalized.unicodeScalars.last, trailingPunctuation.contains(last) {
-            normalized.removeLast()
+    /// Incrementally tracks the last mainline token across appended movetext
+    /// lines so bracketed non-header lines (`[Diagram]`, bare `[%clk ...]`)
+    /// never trigger O(n^2) full-buffer rescans (`Fianchetto-gqsvt`).
+    private struct MainLineTailState {
+        var inBraceComment = false
+        var variationDepth = 0
+        var lastMainLineWord: String?
+
+        var endsWithResult: Bool {
+            guard let word = lastMainLineWord else { return false }
+            var normalized = word
+            let trailingPunctuation = CharacterSet.punctuationCharacters.subtracting(CharacterSet(charactersIn: "-/*½"))
+            while let last = normalized.unicodeScalars.last, trailingPunctuation.contains(last) {
+                normalized.removeLast()
+            }
+            return PGNParser.isResult(normalized) || normalized == "½-½" || normalized == "1/2"
         }
-        return isResult(normalized) || normalized == "½-½" || normalized == "1/2"
+
+        mutating func advance(across line: Substring) {
+            if !inBraceComment && line.hasPrefix("%") { return }
+            var i = line.startIndex
+            while i < line.endIndex {
+                if inBraceComment {
+                    if let end = line[i...].firstIndex(of: "}") {
+                        inBraceComment = false
+                        i = line.index(after: end)
+                    } else {
+                        return
+                    }
+                    continue
+                }
+                let ch = line[i]
+                if ch == "(" {
+                    variationDepth += 1
+                    i = line.index(after: i)
+                } else if ch == ")" {
+                    variationDepth = max(0, variationDepth - 1)
+                    i = line.index(after: i)
+                } else if ch == "{" {
+                    let start = line.index(after: i)
+                    if let end = line[start...].firstIndex(of: "}") {
+                        i = line.index(after: end)
+                    } else {
+                        inBraceComment = true
+                        return
+                    }
+                } else if ch == ";" {
+                    return
+                } else if ch.isWhitespace {
+                    i = line.index(after: i)
+                } else {
+                    let start = i
+                    while i < line.endIndex, !line[i].isWhitespace,
+                          line[i] != "(", line[i] != ")", line[i] != "{", line[i] != ";" {
+                        i = line.index(after: i)
+                    }
+                    let word = String(line[start..<i])
+                    if word.hasPrefix("$"), Int(word.dropFirst()) != nil {
+                        continue
+                    } else if PGNParser.isResult(word) {
+                        if variationDepth == 0 { lastMainLineWord = word }
+                    } else {
+                        let stripped = PGNParser.stripMoveNumberPrefix(word)
+                        if !stripped.isEmpty && variationDepth == 0 {
+                            lastMainLineWord = stripped
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private static func nextLineIsHeaderOrEOF(_ lines: [Substring], after index: Int) -> Bool {

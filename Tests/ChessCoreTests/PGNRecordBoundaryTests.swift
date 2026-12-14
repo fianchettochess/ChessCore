@@ -236,4 +236,25 @@ final class PGNRecordBoundaryTests: XCTestCase {
         XCTAssertEqual(games.first?.tags["Event"], "Good")
         XCTAssertEqual(games.first?.moves, ["d4", "d5"])
     }
+
+    /// Gates Fianchetto-gqsvt: thousands of alternating move lines and bare
+    /// bracketed non-header lines (`[Diagram]`, `[%clk ...]`) must split in
+    /// linear time without O(n^2) full-buffer rescans.
+    func testAlternatingMoveAndBracketLinesSplitInLinearTime() {
+        var lines: [String] = ["[Event \"LongBracketed\"]", ""]
+        lines.reserveCapacity(4005)
+        for i in 1...2000 {
+            lines.append("\(i). Nf3 Nf6")
+            lines.append("[Diagram]")
+        }
+        lines.append("2001. Ng1 Ng8 1/2-1/2")
+        let pgn = lines.joined(separator: "\n")
+        let start = ContinuousClock.now
+        let games = PGNParser.parse(pgn)
+        let elapsed = start.duration(to: .now)
+        XCTAssertEqual(games.count, 1)
+        XCTAssertEqual(games.first?.tags["Event"], "LongBracketed")
+        XCTAssertEqual(games.first?.result, "1/2-1/2")
+        XCTAssertLessThan(elapsed, .seconds(5))
+    }
 }
