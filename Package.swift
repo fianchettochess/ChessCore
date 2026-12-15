@@ -32,12 +32,11 @@ let package = Package(
     products: [
         .library(name: "ChessCore", targets: ["ChessCore"]),
     ],
-    // The command plugin provides `swift package generate-documentation`. It is
-    // resolved and downloaded with the package, but is not linked into the
-    // ChessCore library product.
-    dependencies: [
-        .package(url: "https://github.com/swiftlang/swift-docc-plugin", from: "1.0.0"),
-    ],
+    // No dependencies. The swift-docc-plugin is deliberately NOT declared: every
+    // consumer resolve would inherit its swift-docc -> swift-crypto chain. The
+    // docs workflow adds it temporarily (`swift package add-dependency`); see
+    // .github/workflows/docs.yml and docs-site/docs/installation.md.
+    dependencies: [],
     targets: [
         .target(name: "ChessCore", path: "Sources/ChessCore"),
         // Release-only micro-benchmarks. Invisible to library consumers (they

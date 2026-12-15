@@ -10,9 +10,11 @@ import Foundation
 /// provisioning — and the consumer picks which to link and declare conforming.
 /// A conformance you do not own is declared `@retroactive`.
 ///
-/// - Note: implementations may hijack process-global stdio while live (e.g. an
-///   in-process engine driving its UCI loop over pipes), so only ONE engine should be
-///   live at a time and callers should avoid writing to stdout while one is running.
+/// - Note: some implementations hijack process-global stdio while live (e.g. an
+///   in-process engine driving its UCI loop over pipes). Whether more than one
+///   engine may be live at once is therefore engine-specific: check the
+///   concrete engine's documentation. Where an engine does take over stdio,
+///   callers should avoid writing to stdout while it is running.
 public protocol UCIEngine: AnyObject, Sendable {
     /// Ordered UCI output lines from the engine, without trailing newlines.
     var output: AsyncStream<String> { get }

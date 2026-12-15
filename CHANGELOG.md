@@ -13,6 +13,30 @@ Published tags are never moved or re-cut.
 
 ## [Unreleased]
 
+Target version: 0.18.0 (removals are breaking under `0.x`).
+
+### Added
+
+- `PlacementSearch`: the pruned, deepenable breadth-first search behind
+  `Game.reconcilePath(from:toPlacementOf:maxPly:)`, public so callers can
+  deepen several start positions in cost order.
+
+### Changed
+
+- `Game.reconcilePath(from:toPlacementOf:maxPly:)` now keys positions by a
+  compact placement key and prunes positions too far from the target to reach
+  it in time; results are unchanged (shortest path, first in move-generation
+  order among equals).
+- `pieceTypeFromChar` is now internal.
+- `Package.swift` no longer declares `swift-docc-plugin`, so resolving
+  ChessCore no longer fetches its dependency chain. Build the API docs with the
+  steps in `docs-site/docs/installation.md`.
+
+### Removed
+
+- `Position.stockfishSafeFEN` (deprecated alias): use `consistentFEN`.
+- `tokenizeWithDiagnostics`: use `tokenizeWithVariationDiagnostics`.
+
 ## [0.17.5] — 2026-12-02
 
 ### Added

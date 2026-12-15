@@ -530,15 +530,8 @@ public enum PGNParser {
         return String(reflecting: fast) == String(reflecting: scan(moveText).tokens)
     }
 
-    /// Tokenize move text and return any diagnostics discovered while scanning it.
-    public static func tokenizeWithDiagnostics(
-        _ moveText: String
-    ) -> (tokens: [PGNToken], diagnostics: [PGNDiagnostic], hasInconsistentMoveNumbers: Bool) {
-        let scanned = scan(moveText)
-        return (scanned.tokens, scanned.diagnostics, scanned.hasInconsistentMoveNumbers)
-    }
-
-    /// Tokenize with written variation offsets for loss-aware game loading.
+    /// Tokenize move text, returning the diagnostics discovered while scanning it
+    /// and the written variation offsets, for loss-aware game loading.
     /// Carry the diagnostics, move-number consistency and variation offsets into a
     /// manually constructed `PGNGame` so loading can report loss or uncertainty.
     public static func tokenizeWithVariationDiagnostics(
@@ -1395,7 +1388,7 @@ public enum PGNParser {
 
     // Internal (not private) so the companion `PGN.swift` file's
     // `loadGame` path can reuse it without duplicating the table.
-    public static func pieceTypeFromChar(_ char: Character) -> PieceType? {
+    static func pieceTypeFromChar(_ char: Character) -> PieceType? {
         switch char {
         case "K": .king
         case "Q": .queen

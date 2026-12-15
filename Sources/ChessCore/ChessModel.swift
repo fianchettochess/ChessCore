@@ -686,10 +686,6 @@ public struct Position: Equatable, Sendable {
         return sanitized.fen
     }
 
-    @available(*, deprecated, renamed: "consistentFEN",
-               message: "Renamed: the invariant is not specific to one engine.")
-    public var stockfishSafeFEN: String { consistentFEN }
-
     /// The castling rights the placement can support: each right survives only
     /// while its king and rook stand on their start squares.
     var sanitizedCastlingRights: CastlingRights {

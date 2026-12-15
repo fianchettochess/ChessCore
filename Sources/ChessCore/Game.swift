@@ -320,45 +320,21 @@ public final class Game {
 
     /// Pure variant of ``reconcilePath(toPlacementOf:maxPly:)`` searching from an
     /// arbitrary start position. Retract-aware corrections probe each ancestor of
-    /// the current line with this before falling back to a destructive reload.
+    /// the current line with this (or, to deepen several starts in cost order,
+    /// with ``PlacementSearch`` directly) before falling back to a destructive
+    /// reload.
+    ///
+    /// The search is breadth-first, so the result is a shortest path (the first
+    /// in move-generation order among equals). It keys positions by a compact
+    /// placement key and prunes positions too far from the target to reach it
+    /// within `maxPly`; see ``PlacementSearch``.
     public static func reconcilePath(
         from start: Position,
         toPlacementOf target: Position,
         maxPly: Int = 4
     ) -> [Move]? {
-        func placementKey(_ p: Position) -> String {
-            let parts = p.fen.split(separator: " ")
-            let placement = parts.first.map(String.init) ?? ""
-            let sideToMove = parts.count >= 2 ? String(parts[1]) : ""
-            return placement + " " + sideToMove
-        }
-
-        let targetKey = placementKey(target)
-        if placementKey(start) == targetKey { return [] }   // already in sync
-
-        // Breadth-first over legal-move sequences, deduped by placement so the search
-        // stays small even at the default depth.
-        var frontier: [(pos: Position, path: [Move])] = [(start, [])]
-        var seen: Set<String> = [placementKey(start)]
-        for _ in 0..<max(0, maxPly) {
-            var next: [(pos: Position, path: [Move])] = []
-            for (pos, path) in frontier {
-                for move in MoveGenerator.legalMoves(for: pos) {
-                    var advanced = pos
-                    MoveGenerator.applyMoveUnchecked(&advanced, move)
-                    let key = placementKey(advanced)
-                    if key == targetKey {
-                        return path + [move]
-                    }
-                    if seen.insert(key).inserted {
-                        next.append((advanced, path + [move]))
-                    }
-                }
-            }
-            frontier = next
-            if frontier.isEmpty { break }
-        }
-        return nil
+        var search = PlacementSearch(start: start, toPlacementOf: target, maxPly: maxPly)
+        return search.deepen(to: maxPly)
     }
 
     // MARK: - Tree editing

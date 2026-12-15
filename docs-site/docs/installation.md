@@ -72,16 +72,16 @@ import ChessCore
 
 ## Building the API documentation
 
-ChessCore ships a DocC catalog and declares the
-[swift-docc-plugin](https://github.com/swiftlang/swift-docc-plugin), which adds
-the documentation command below. SwiftPM resolves the plugin package, but it is
-not linked into the ChessCore library product.
+ChessCore ships a DocC catalog but does not declare the
+[swift-docc-plugin](https://github.com/swiftlang/swift-docc-plugin), so that
+resolving ChessCore never fetches the plugin's dependency chain. Add the plugin
+to a scratch checkout, then run the documentation command:
 
 ```bash
-swift package generate-documentation --target ChessCore
-# or, to a directory you choose:
-swift package --allow-writing-to-directory ./docs \
-    generate-documentation --target ChessCore --output-path ./docs
+swift package add-dependency https://github.com/swiftlang/swift-docc-plugin --from 1.0.0
+swift package --allow-writing-to-directory ./docs-out \
+    generate-documentation --target ChessCore --output-path ./docs-out
+git checkout Package.swift   # drop the temporary dependency (Package.resolved is untracked)
 ```
 
 ## Verifying the install
