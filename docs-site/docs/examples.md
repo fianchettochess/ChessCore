@@ -54,7 +54,9 @@ let san = sanMoveList(["e2e4", "e7e5", "g1f3", "b8c6"])
 let games = PGNParser.parse(pgnString)
 guard let game = games.first else { return }
 
-let line = PGNParser.parseMainLineSnapshot(from: game)
+let snapshotOnly = PGNLoadOptions(buildsTree: false, mainLinePliesLimit: .max)
+// A snapshot was requested, so mainLine is always set.
+let line = PGNParser.load(game, options: snapshotOnly).mainLine!
 for (i, snap) in line.moves.enumerated() {
     let moveNo = i / 2 + 1
     let dots = i.isMultiple(of: 2) ? "." : "..."
@@ -69,10 +71,30 @@ for (i, snap) in line.moves.enumerated() {
 @MainActor
 func importGames(_ pgn: String) async -> [ParsedMainLine] {
     await Task.detached(priority: .userInitiated) {
-        PGNParser.parse(pgn).map { PGNParser.parseMainLineSnapshot(from: $0) }
+        let snapshotOnly = PGNLoadOptions(buildsTree: false, mainLinePliesLimit: .max)
+        return PGNParser.parse(pgn).map { PGNParser.load($0, options: snapshotOnly).mainLine! }
     }.value
 }
 ```
+
+## Open a stored game as a live Game
+
+```swift
+guard let parsed = PGNParser.parse(pgnString).first else { return }
+let result = PGNParser.load(parsed)
+if let tree = result.tree {
+    let game = tree.makeGame()   // positioned at the end of the main line
+    if result.report?.canReplaceStoredText == true {
+        // Safe to store game.exportPGN() in place of the original text.
+    }
+} else if let error = result.treeError {
+    print("Could not load: \(error)")
+}
+```
+
+Migrating from 0.17: `PGNParser.parseMainLineSnapshot(from:)` and
+`PGNParser.loadGame(from:)` are deprecated shims over `load(_:options:)` and
+return what they did before.
 
 ## Build an EngineAnalysis from UCI output
 

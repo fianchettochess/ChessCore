@@ -266,8 +266,9 @@ for a full walkthrough. The key entry points:
 
 | Function | Description |
 |---|---|
-| `PGNParser.loadGame(from: String) -> Game?` | Parse PGN text; return first game as a live `Game` |
-| `PGNParser.loadGame(from: PGNGame) -> Game?` | Build a live `Game` from a `PGNGame` you already parsed |
+| `PGNParser.load(_: PGNGame, options:) -> PGNLoadResult` | One pass: the move tree (`PGNTree`), its loss report, and optionally the main-line snapshot; `treeError` says why there is no tree |
+| `PGNTree.makeGame() -> Game` | The loaded tree as a live `Game`, at the end of its main line |
+| `PGNTree.gameTreeSnapshot() -> GameTreeSnapshot` | The snapshot capturing that game would give, without building it |
 | `PGNExporter.export(game: Game, tags:) -> String` | Full PGN with headers + move text |
 | `PGNExporter.moveText(for: [MoveNode]) -> String` | Move text only (no headers) |
 | `Game.exportPGN() -> String` | Convenience wrapper for `PGNExporter.export` |
@@ -276,3 +277,8 @@ for a full walkthrough. The key entry points:
 
 `SetUp`/`FEN` tags are honored: a PGN that starts from a non-initial position
 will seed the `Game` from the tag's FEN before replaying moves.
+
+Migrating from 0.17: `PGNParser.loadGame(from:)` (`String` and `PGNGame`
+overloads) is deprecated; it equals `load(_:options:)` with `reportsLoss: false`
+followed by `tree?.makeGame()` (the `String` overload parses with
+`parseCounted(_:)` and returns `nil` when the first record was skipped).

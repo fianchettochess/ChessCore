@@ -985,13 +985,14 @@ public enum PGNParser {
     ///   - pliesLimit: Stop collecting after this many plies. Useful when only
     ///     an opening prefix is wanted, since it avoids paying the full parse
     ///     cost of a long game. Defaults to no limit.
+    @available(*, deprecated, message: "Tokenize into a PGNGame and use load(_:options:) with mainLinePliesLimit")
     public static func mainLineSnapshot(
         fromMoveText moveText: String,
         pliesLimit: Int = Int.max
     ) -> ParsedMainLine {
         var pgnGame = PGNGame()
         pgnGame.moveTokens = tokenize(moveText)
-        return parseMainLineSnapshot(from: pgnGame, pliesLimit: pliesLimit)
+        return load(pgnGame, options: PGNLoadOptions(buildsTree: false, mainLinePliesLimit: pliesLimit)).mainLine!
     }
 
     /// Build a `Sendable` main-line snapshot from a parsed PGN game.
@@ -1007,169 +1008,15 @@ public enum PGNParser {
     ///     against the initial position.
     ///   - pliesLimit: Stop collecting after this many plies. Defaults to no
     ///     limit.
+    ///
+    /// Deprecated shim for `load` with `buildsTree: false` and `mainLinePliesLimit`.
+    @available(*, deprecated, message: "Use load(_:options:) with mainLinePliesLimit; read mainLine")
     public static func parseMainLineSnapshot(
         from pgnGame: PGNGame,
         pliesLimit: Int = Int.max
     ) -> ParsedMainLine {
-        let replay = replayInput(pgnGame)
-        let snapshot = replayMainLineSnapshot(from: replay, pliesLimit: pliesLimit,
-                                               repairParenthesizedPromotions: true)
-        let changesWord: (String) -> Bool = {
-            $0.contains("(") && readableMoveWord($0).san
-                != readableMoveWord($0, repairParenthesizedPromotions: false).san
-        }
-        let changesReading = replay.moveTokens.count != pgnGame.moveTokens.count
-            || (pgnGame.moveTokens.isEmpty ? pgnGame.moves.contains(where: changesWord)
-                : pgnGame.moveTokens.contains { if case .move(let word) = $0 { return changesWord(word) }; return false })
-        guard changesReading else { return snapshot }
-        // Repaired promotions retain their improved replay, but diagnostics are
-        // a compatibility contract: evaluate the original input as 0.17.1 did.
-        let legacy = replayMainLineSnapshot(from: pgnGame, pliesLimit: pliesLimit,
-                                             repairParenthesizedPromotions: false)
-        return ParsedMainLine(startPosition: snapshot.startPosition, moves: snapshot.moves,
-                              diagnostics: legacy.diagnostics, notices: snapshot.notices)
-    }
-
-    private static func replayMainLineSnapshot(
-        from pgnGame: PGNGame,
-        pliesLimit: Int,
-        repairParenthesizedPromotions: Bool
-    ) -> ParsedMainLine {
-        // Invalid setup input fails closed. Falling back to the initial board
-        // would make unrelated SAN appear valid and manufacture a line.
-        guard let startPosition = startingPosition(for: pgnGame) else {
-            let fen = pgnGame.tags["FEN"] ?? ""
-            return ParsedMainLine(
-                startPosition: .initial(),
-                moves: [],
-                diagnostics: pgnGame.diagnostics + [.invalidFEN(fen)],
-                notices: pgnGame.notices
-            )
-        }
-        var position = startPosition
-        var moves: [MainLineMoveSnapshot] = []
-        var notices = pgnGame.notices
-
-        let tokens: [PGNToken] = pgnGame.moveTokens.isEmpty
-            ? pgnGame.moves.map { .move($0) }
-            : pgnGame.moveTokens
-
-        var variationDepth = 0
-
-        var bracketNoteEnd: Int?
-        for (index, token) in tokens.enumerated() {
-            // Stop early once the prefix is satisfied; no remaining tokens matter.
-            if moves.count >= pliesLimit { break }
-            switch token {
-            case .variationStart:
-                variationDepth += 1
-            case .variationEnd:
-                if variationDepth > 0 { variationDepth -= 1 }
-            case .move(let san):
-                guard variationDepth == 0 else { continue }
-                if let end = bracketNoteEnd, index <= end { continue }
-                if san.hasPrefix("["), let end = tokens[index...].firstIndex(where: {
-                    if case .move(let word) = $0 { return word.hasSuffix("]") }
-                    return false
-                }), tokens[index...end].allSatisfy({ if case .move = $0 { return true }; return false }) {
-                    bracketNoteEnd = end
-                    continue
-                }
-                if isReportNoise(san) || (san.hasPrefix("[") && san.hasSuffix("]")) { continue }
-                let word = readableMoveWord(san, repairParenthesizedPromotions: repairParenthesizedPromotions)
-                let (cleanedSan, written) = MoveAnnotation.extract(from: word.san)
-                let annotation = written ?? word.nag.flatMap(MoveAnnotation.from(nag:))
-                // Generate the legal-move list once for both the SAN parse and
-                // the canonical-notation derivation.
-                let legal = MoveGenerator.legalMoves(for: position)
-                guard let move = parseMove(cleanedSan, in: position, legalMoves: legal) else {
-                    // Never skip a failed main-line token and continue from the
-                    // wrong board. Discard the partial snapshot and report the
-                    // exact point at which interpretation stopped.
-                    return ParsedMainLine(
-                        startPosition: startPosition,
-                        moves: [],
-                        diagnostics: pgnGame.diagnostics + [
-                            .unparseableMainlineMove(
-                                san: cleanedSan,
-                                plyIndex: moves.count
-                            )
-                        ],
-                        notices: notices
-                    )
-                }
-                if isInferredPawnCapture(cleanedSan, move) {
-                    notices.append(.inferredPawnCapture(san: san, plyIndex: moves.count))
-                }
-                let positionBefore = position
-                let notation = MoveGenerator.algebraicNotation(for: move, in: positionBefore, legalMoves: legal)
-                MoveGenerator.applyMoveUnchecked(&position, move)
-                moves.append(MainLineMoveSnapshot(
-                    move: move,
-                    notation: notation,
-                    positionBefore: positionBefore,
-                    positionAfter: position,
-                    annotation: annotation,
-                    comment: nil,
-                    engineEval: nil,
-                    engineBestMoveUCI: nil,
-                    clockSeconds: nil
-                ))
-            case .nag(let number):
-                guard variationDepth == 0,
-                      let annotation = MoveAnnotation.from(nag: number),
-                      let lastIdx = moves.indices.last else { continue }
-                let prev = moves[lastIdx]
-                moves[lastIdx] = MainLineMoveSnapshot(
-                    move: prev.move,
-                    notation: prev.notation,
-                    positionBefore: prev.positionBefore,
-                    positionAfter: prev.positionAfter,
-                    annotation: annotation,
-                    comment: prev.comment,
-                    engineEval: prev.engineEval,
-                    engineBestMoveUCI: prev.engineBestMoveUCI,
-                    clockSeconds: prev.clockSeconds
-                )
-            case .comment(let text):
-                guard variationDepth == 0,
-                      let lastIdx = moves.indices.last else { continue }
-                let trimmed = text.trimmingCharacters(in: CharacterSet.whitespaces)
-                guard !trimmed.isEmpty else { continue }
-                let parsed = parseEngineComment(trimmed)
-                let prev = moves[lastIdx]
-                let combinedComment: String?
-                if let user = parsed.comment {
-                    combinedComment = prev.comment.map { $0 + " " + user } ?? user
-                } else {
-                    combinedComment = prev.comment
-                }
-                let bestUCI: String?
-                if let best = parsed.bestMove {
-                    bestUCI = UCIParser.sanToUCI(best, in: prev.positionBefore) ?? best
-                } else {
-                    bestUCI = prev.engineBestMoveUCI
-                }
-                moves[lastIdx] = MainLineMoveSnapshot(
-                    move: prev.move,
-                    notation: prev.notation,
-                    positionBefore: prev.positionBefore,
-                    positionAfter: prev.positionAfter,
-                    annotation: prev.annotation,
-                    comment: combinedComment,
-                    engineEval: parsed.eval ?? prev.engineEval,
-                    engineBestMoveUCI: bestUCI,
-                    clockSeconds: parsed.clockSeconds ?? prev.clockSeconds
-                )
-            }
-        }
-
-        return ParsedMainLine(
-            startPosition: startPosition,
-            moves: moves,
-            diagnostics: pgnGame.diagnostics,
-            notices: notices
-        )
+        // A snapshot is always requested here, so the result always carries one.
+        load(pgnGame, options: PGNLoadOptions(buildsTree: false, mainLinePliesLimit: pliesLimit)).mainLine!
     }
 
     /// The `[%clk H:MM:SS(.f)]` pattern, compiled ONCE. Broadcast PGNs carry a
