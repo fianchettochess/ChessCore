@@ -269,10 +269,9 @@ public enum PGNParser {
             let shape = lineShape(text, range)
             let trimmedIsEmpty: Bool
             let isBracketed: Bool
-            var trimmed: String {
-                if let shape { return text.string(shape.trimmed) }
-                return line.trimmingCharacters(in: CharacterSet.whitespaces)
-            }
+            // Built at most once, and only for the lines that read it.
+            lazy var trimmed: String = shape.map { text.string($0.trimmed) }
+                ?? line.trimmingCharacters(in: CharacterSet.whitespaces)
             if let shape {
                 trimmedIsEmpty = shape.empty
                 isBracketed = shape.bracketed
@@ -528,16 +527,15 @@ public enum PGNParser {
     // its bytes, any other word by the `String` readers it always used.
     private static func scan(
         _ moveText: String
-    ) -> (tokens: [PGNToken], result: String?, diagnostics: [PGNDiagnostic], hasInconsistentMoveNumbers: Bool, variationWrittenOffsets: [Int: Int], lastMainLineWord: String?) {
+    ) -> (tokens: [PGNToken], result: String?, diagnostics: [PGNDiagnostic], hasInconsistentMoveNumbers: Bool, variationWrittenOffsets: [Int: Int]) {
         PGNCharacters.read(moveText) { scan($0) }
     }
 
     private static func scan(
         _ text: PGNCharacters
-    ) -> (tokens: [PGNToken], result: String?, diagnostics: [PGNDiagnostic], hasInconsistentMoveNumbers: Bool, variationWrittenOffsets: [Int: Int], lastMainLineWord: String?) {
+    ) -> (tokens: [PGNToken], result: String?, diagnostics: [PGNDiagnostic], hasInconsistentMoveNumbers: Bool, variationWrittenOffsets: [Int: Int]) {
         var tokens: [PGNToken] = []
         var result: String?
-        var lastMainLineWord: String?
         var diagnostics: [PGNDiagnostic] = []
         var variationDepth = 0
         var previousWrittenPosition: Int?
@@ -683,11 +681,10 @@ public enum PGNParser {
                 if let nagNumber = word.nag {
                     tokens.append(.nag(nagNumber))
                 } else if word.isResult {
-                    if variationDepth == 0 { let written = word.string; result = written; lastMainLineWord = written }
+                    if variationDepth == 0 { result = word.string }
                 } else {
                     let stripped = word.strippingMoveNumberPrefix
                     if !stripped.isEmpty {
-                        if variationDepth == 0 { lastMainLineWord = stripped }
                         tokens.append(.move(stripped))
                         if trackWrittenLines && variationDepth <= maximumVariationDepth && !isReportNoise(stripped) {
                             let index = writtenLines.count - 1
@@ -707,7 +704,7 @@ public enum PGNParser {
         }
 
         for line in writtenLines.dropFirst() { recordOffset(line) }
-        return (tokens, result, diagnostics, hasInconsistentMoveNumbers, offsets, lastMainLineWord)
+        return (tokens, result, diagnostics, hasInconsistentMoveNumbers, offsets)
     }
 
     public static func flatMoves(from tokens: [PGNToken]) -> [String] {
@@ -1262,6 +1259,13 @@ public enum PGNParser {
     ///   remaining prose, and the clock reading in seconds — each `nil` when
     ///   the comment did not carry it.
     public static func parseEngineComment(_ text: String) -> (eval: String?, bestMove: String?, comment: String?, clockSeconds: TimeInterval?) {
+        // Printable-ASCII comments (nearly all of them) are read from their bytes.
+        if let bytes = plainCommentBytes(text) { return plainEngineComment(bytes) }
+        return textEngineComment(text)
+    }
+
+    /// ``parseEngineComment(_:)`` for comments the byte reader leaves to `String`.
+    static func textEngineComment(_ text: String) -> EngineComment {
         var remaining = text
         var clockSeconds: TimeInterval?
         var taggedEval: String?

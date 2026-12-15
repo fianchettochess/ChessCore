@@ -261,26 +261,53 @@ public enum ChessVariant: String, Equatable, Hashable, Codable, Sendable, CaseIt
     case standard
     case chess960
 
-    /// The variant a PGN `[Variant]` tag names, or `nil` for a variant this
-    /// package does not play (Crazyhouse, Atomic, …), which a caller should
-    /// skip rather than read as standard chess.
-    ///
-    /// A missing or empty tag, `Standard`, `Chess` and Lichess's
-    /// `From Position` are standard. `Chess960`, `Fischerandom`,
-    /// `Fischer Random`, `Chess960 Fischer Random`, `Freestyle` and `960` are
-    /// Chess960. Case, spaces,
-    /// hyphens and underscores are ignored.
-    public init?(pgnVariantTag tag: String?) {
-        let key = String((tag ?? "").lowercased().filter { !" -_".contains($0) })
-        switch key {
-        case "", "standard", "chess", "normal", "fromposition":
-            self = .standard
-        case "chess960", "960", "fischerandom", "fischerrandom", "fischerandomchess",
-             "fischerrandomchess960", "chess960fischerrandom", "freestyle", "freestylechess":
-            self = .chess960
-        default:
+    /// How a PGN `[Variant]` tag (or a server's variant / rules field) reads:
+    /// a variant this package plays, or one it does not.
+    public enum TagClassification: Equatable, Hashable, Sendable {
+        case supported(ChessVariant)
+        /// A variant this package does not play (Crazyhouse, Atomic, …),
+        /// which a caller should skip rather than read as standard chess.
+        /// `name` is the tag with surrounding whitespace trimmed.
+        case unsupported(name: String)
+
+        /// The variant to play, or `nil` when it is unsupported.
+        public var variant: ChessVariant? {
+            if case .supported(let variant) = self { return variant }
             return nil
         }
+    }
+
+    /// Classify a PGN `[Variant]` tag, a Lichess `variant` field or a
+    /// Chess.com `rules` field. This is the one list of variant names.
+    ///
+    /// Case, whitespace (spaces, tabs, line breaks), hyphens and underscores
+    /// are ignored. A missing, empty or `?` tag, `Standard`, `Chess`, `Normal`
+    /// and Lichess's `From Position` are standard. `Chess960`, `960`,
+    /// `Fischerandom`, `Fischer Random`, `Fischer Random Chess`,
+    /// `Chess960 Fischer Random`, `Freestyle` and `Freestyle Chess` are
+    /// Chess960. Anything else is ``TagClassification/unsupported(name:)``.
+    public static func classify(pgnVariantTag tag: String?) -> TagClassification {
+        let trimmed = (tag ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return .supported(.standard) }
+        // Only spaces, hyphens and underscores are ignored, as the kit's import
+        // policy did; a tag of nothing but punctuation is an unknown variant.
+        let key = String(trimmed.lowercased().filter { $0 != " " && $0 != "-" && $0 != "_" })
+        switch key {
+        case "?", "standard", "chess", "normal", "fromposition":
+            return .supported(.standard)
+        case "chess960", "960", "fischerandom", "fischerrandom", "fischerandomchess",
+             "fischerrandomchess", "fischerrandomchess960", "chess960fischerrandom", "freestyle", "freestylechess":
+            return .supported(.chess960)
+        default:
+            return .unsupported(name: trimmed)
+        }
+    }
+
+    /// The variant a PGN `[Variant]` tag names, or `nil` for a variant this
+    /// package does not play. See ``classify(pgnVariantTag:)``.
+    public init?(pgnVariantTag tag: String?) {
+        guard let variant = Self.classify(pgnVariantTag: tag).variant else { return nil }
+        self = variant
     }
 
     /// The value this package writes in a PGN `[Variant]` tag, or `nil` for

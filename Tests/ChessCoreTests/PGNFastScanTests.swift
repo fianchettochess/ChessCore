@@ -75,7 +75,9 @@ final class PGNFastScanTests: XCTestCase {
     /// Set PGN_FAST_SCAN_CORPUS to a directory to check every *.pgn, *.json
     /// and *.txt file's text (and each JSON string value).
     func testByteReaderMatchesOnAnExternalCorpus() throws {
-        guard let root = ProcessInfo.processInfo.environment["PGN_FAST_SCAN_CORPUS"] else { return }
+        guard let root = ProcessInfo.processInfo.environment["PGN_FAST_SCAN_CORPUS"] else {
+            throw XCTSkip("Set PGN_FAST_SCAN_CORPUS to a directory of PGN, JSON or text files to run this check.")
+        }
         var checked = 0, mismatches = 0
         let enumerator = FileManager.default.enumerator(atPath: root)
         while let path = enumerator?.nextObject() as? String {

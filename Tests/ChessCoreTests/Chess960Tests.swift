@@ -262,16 +262,31 @@ final class Chess960Tests: XCTestCase {
 
     // MARK: - Variant tag
 
+    /// The one list of variant names: FianchettoKit's importers skip games
+    /// by it, so a name moving between rows changes which games import and
+    /// which skip notice the user sees.
     func testPGNVariantTagNames() {
-        let rows: [(String?, ChessVariant?)] = [
-            (nil, .standard), ("", .standard), ("Standard", .standard), ("From Position", .standard),
-            ("Chess960", .chess960), ("chess 960", .chess960), ("Fischerandom", .chess960),
-            ("Fischer Random", .chess960), ("Chess960 Fischer Random", .chess960),
-            ("chess960_fischer-random", .chess960), ("Freestyle", .chess960), ("960", .chess960),
-            ("Crazyhouse", nil), ("Atomic", nil),
+        let rows: [(String?, ChessVariant.TagClassification)] = [
+            (nil, .supported(.standard)), ("", .supported(.standard)), (" \t\n", .supported(.standard)),
+            ("?", .supported(.standard)), (" ? ", .supported(.standard)), ("Standard", .supported(.standard)),
+            ("chess", .supported(.standard)), ("Normal", .supported(.standard)),
+            ("From Position", .supported(.standard)), ("from_position", .supported(.standard)),
+            ("Chess960", .supported(.chess960)), ("chess 960", .supported(.chess960)),
+            ("\tChess960\r\n", .supported(.chess960)), ("Fischerandom", .supported(.chess960)),
+            ("Fischer Random", .supported(.chess960)), ("Fischer Random Chess", .supported(.chess960)),
+            ("Chess960 Fischer Random", .supported(.chess960)), ("chess960_fischer-random", .supported(.chess960)),
+            ("Freestyle", .supported(.chess960)), ("Freestyle Chess", .supported(.chess960)),
+            ("960", .supported(.chess960)),
+            ("Crazyhouse", .unsupported(name: "Crazyhouse")), ("\tKing of the Hill\n", .unsupported(name: "King of the Hill")),
+            ("??", .unsupported(name: "??")),
+            // Punctuation alone names no variant, and only spaces, hyphens and
+            // underscores are ignored inside a name (the kit's import rule).
+            ("-", .unsupported(name: "-")), ("_", .unsupported(name: "_")), ("- _", .unsupported(name: "- _")),
+            ("chess\t960", .unsupported(name: "chess\t960")),
         ]
         for (tag, expected) in rows {
-            XCTAssertEqual(ChessVariant(pgnVariantTag: tag), expected, tag ?? "nil")
+            XCTAssertEqual(ChessVariant.classify(pgnVariantTag: tag), expected, tag ?? "nil")
+            XCTAssertEqual(ChessVariant(pgnVariantTag: tag), expected.variant, tag ?? "nil")
         }
     }
 

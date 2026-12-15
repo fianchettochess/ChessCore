@@ -227,7 +227,23 @@ extension PGNParser {
     }
 
     // Mirrors the comment reader only for loss accounting; it never changes what it reads.
+    // Its verdict gates `canReplaceStoredText`; the byte reader gives the same verdicts.
     static func commentLosesText(_ text: String, node: PGNTree.Node) -> Bool {
+        if let bytes = plainCommentBytes(text) { return plainCommentLosesText(bytes, node: node) }
+        return textCommentLosesText(text, node: node)
+    }
+
+    /// Whether a comment's evaluation, clock or best move differs from what the node already holds.
+    static func commentContradicts(_ node: PGNTree.Node, _ parsed: EngineComment) -> Bool {
+        if let eval = parsed.eval, let old = node.engineEval, eval != old { return true }
+        if let clock = parsed.clockSeconds, let old = node.clockSeconds, clock != old { return true }
+        if let best = parsed.bestMove, let old = node.engineBestMoveUCI,
+           (UCIParser.sanToUCI(best, in: node.positionBefore) ?? best) != old { return true }
+        return false
+    }
+
+    /// ``commentLosesText(_:node:)`` for comments the byte reader leaves to `String`.
+    static func textCommentLosesText(_ text: String, node: PGNTree.Node) -> Bool {
         func matches(_ value: String, _ pattern: String) -> Bool {
             value.range(of: pattern, options: .regularExpression) != nil
         }
@@ -236,10 +252,7 @@ extension PGNParser {
         if count("[%eval") > 1 || count("[%clk") > 1 { return true }
         if matches(text, #"\[%clk\s+\d+:\d{2}:\d{2}(?:\.\d+)?\]"#) && parsed.clockSeconds == nil { return true }
         if let best = parsed.bestMove, !matches(best, #"^(?:[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=?[QRBNqrbn])?|O-O(?:-O)?|0-0(?:-0)?|[a-h][1-8][a-h][1-8][qrbn]?)[+#]?[!?]*$"#) { return true }
-        if let eval = parsed.eval, let old = node.engineEval, eval != old { return true }
-        if let clock = parsed.clockSeconds, let old = node.clockSeconds, clock != old { return true }
-        if let best = parsed.bestMove, let old = node.engineBestMoveUCI,
-           (UCIParser.sanToUCI(best, in: node.positionBefore) ?? best) != old { return true }
+        if commentContradicts(node, parsed) { return true }
         // Strip tags first: a clock and a bare mate can share a semicolon part.
         let withoutTags = text.replacingOccurrences(of: #"\[%(?:eval|clk)[^\]]*\]"#, with: "", options: .regularExpression)
         var evals: [String] = []

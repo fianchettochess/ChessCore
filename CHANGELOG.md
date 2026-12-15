@@ -34,6 +34,11 @@ Target version: 0.18.0 (removals are breaking under `0.x`).
   form. `Position.chess960(startPosition:)` builds SP 0…959. PGN reads
   `[Variant "Chess960" | "Fischerandom" | "Chess960 Fischer Random" | "Freestyle"]` (`ChessVariant(pgnVariantTag:)`,
   `nil` for unsupported variants) and new 960 games export `[Variant "Chess960"]`.
+  `ChessVariant.classify(pgnVariantTag:)` returns a `TagClassification`
+  (`.supported(ChessVariant)` / `.unsupported(name:)`) and is the one list of
+  variant names for PGN tags, Lichess `variant` and Chess.com `rules`; a missing,
+  empty, whitespace-only or `?` tag is standard; case, spaces, hyphens and
+  underscores are ignored, and a tag of punctuation alone is unsupported.
   `GameTreeSnapshot.variant` adds a `"variant"` key only for 960 snapshots;
   `CastlingRights` `Codable` adds a rook-file key only off the corners.
 - `PGNParser.load(_:options:)`: one pass over a game's tokens builds the move
@@ -49,6 +54,10 @@ Target version: 0.18.0 (removals are breaking under `0.x`).
 
 ### Changed
 
+- `PGNParser.parseEngineComment(_:)` and the replay's loss accounting read a
+  printable-ASCII comment (`[%clk]`, `[%eval]`, `; best`, prose) from its bytes
+  instead of regular expressions, with the same results; replay of
+  clock-annotated games is about 3.5x faster. Other comments read as before.
 - `Game.reconcilePath(from:toPlacementOf:maxPly:)` now keys positions by a
   compact placement key and prunes positions too far from the target to reach
   it in time; results are unchanged (shortest path, first in move-generation
