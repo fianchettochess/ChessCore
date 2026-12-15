@@ -185,10 +185,39 @@ extension PGNParser {
     }
 
     static func isReportNoise(_ san: String) -> Bool {
+        if let ascii = asciiIsReportNoise(san) { return ascii }
         let cleaned = MoveAnnotation.extract(from: san).cleaned
         return isMoveTextNoise(cleaned) || (!cleaned.isEmpty && cleaned.allSatisfy { $0.isASCII && $0.isNumber })
             || isNumberedEllipsis(cleaned)
             || cleaned == "1/2" || cleaned == "½-½"
+    }
+
+    /// The ASCII-only words of ``moveTextMarkup``: no other can equal an
+    /// ASCII word.
+    private static let asciiMoveTextMarkup: [[UInt8]] = moveTextMarkup.filter(\.utf8.isASCIIBytes).map { Array($0.utf8) }
+
+    /// ``isReportNoise(_:)`` read from the bytes of a word whose every
+    /// character is one ASCII byte, or `nil` for any other word. There the
+    /// annotation suffixes are bytes, `isNumber` is the ASCII digits, and the
+    /// ellipsis and `½` forms cannot occur.
+    private static func asciiIsReportNoise(_ san: String) -> Bool? {
+        let read = san.utf8.withContiguousStorageIfAvailable { bytes -> Bool? in
+            for byte in bytes where byte >= 0x80 || byte == 0x0D { return nil }
+            // `MoveAnnotation.extract(from:)`: two-mark suffixes first.
+            var count = bytes.count
+            if count >= 2, (bytes[count - 1] == 0x21 || bytes[count - 1] == 0x3F),
+               (bytes[count - 2] == 0x21 || bytes[count - 2] == 0x3F) {
+                count -= 2
+            } else if count >= 1, bytes[count - 1] == 0x21 || bytes[count - 1] == 0x3F {
+                count -= 1
+            }
+            let cleaned = UnsafeBufferPointer(rebasing: bytes[0..<count])
+            if cleaned.isEmpty || cleaned.allSatisfy({ $0 == 0x2E }) { return true }
+            if asciiMoveTextMarkup.contains(where: { $0.elementsEqual(cleaned) }) { return true }
+            if cleaned.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) { return true }
+            return cleaned.elementsEqual("1/2".utf8)
+        }
+        return read ?? nil
     }
 
     static func isNumberedEllipsis(_ word: String) -> Bool {
@@ -476,6 +505,9 @@ extension PGNExporter {
         tags["White"] = "Player 1"
         tags["Black"] = "Player 2"
         tags["Result"] = resultString(for: game)
+        if let variant = game.variant.pgnVariantTag {
+            tags["Variant"] = variant
+        }
         if game.startPosition != .initial() {
             tags["SetUp"] = "1"
             tags["FEN"] = game.startPosition.fen

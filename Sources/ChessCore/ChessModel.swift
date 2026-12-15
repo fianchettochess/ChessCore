@@ -250,22 +250,104 @@ public struct Square: Hashable, Equatable, Codable, Sendable {
     }
 }
 
-public struct CastlingRights: Equatable, Hashable, Codable, Sendable {
-    public var whiteKingside = true
-    public var whiteQueenside = true
-    public var blackKingside = true
-    public var blackQueenside = true
+/// The rules a position is played under.
+///
+/// Only castling differs. In ``chess960`` (Fischer Random, also published as
+/// Freestyle) the back rank is shuffled, so each castling right names the file
+/// of the rook it castles with, the king may castle from any file between its
+/// rooks, and a castle is written in UCI as the king taking its own rook
+/// (`e1h1`). Everything else, SAN `O-O` / `O-O-O` included, is shared.
+public enum ChessVariant: String, Equatable, Hashable, Codable, Sendable, CaseIterable {
+    case standard
+    case chess960
 
+    /// The variant a PGN `[Variant]` tag names, or `nil` for a variant this
+    /// package does not play (Crazyhouse, Atomic, …), which a caller should
+    /// skip rather than read as standard chess.
+    ///
+    /// A missing or empty tag, `Standard`, `Chess` and Lichess's
+    /// `From Position` are standard. `Chess960`, `Fischerandom`,
+    /// `Fischer Random`, `Chess960 Fischer Random`, `Freestyle` and `960` are
+    /// Chess960. Case, spaces,
+    /// hyphens and underscores are ignored.
+    public init?(pgnVariantTag tag: String?) {
+        let key = String((tag ?? "").lowercased().filter { !" -_".contains($0) })
+        switch key {
+        case "", "standard", "chess", "normal", "fromposition":
+            self = .standard
+        case "chess960", "960", "fischerandom", "fischerrandom", "fischerandomchess",
+             "fischerrandomchess960", "chess960fischerrandom", "freestyle", "freestylechess":
+            self = .chess960
+        default:
+            return nil
+        }
+    }
+
+    /// The value this package writes in a PGN `[Variant]` tag, or `nil` for
+    /// standard chess, which writes no tag.
+    public var pgnVariantTag: String? {
+        switch self {
+        case .standard: nil
+        case .chess960: "Chess960"
+        }
+    }
+}
+
+/// Which castles each side may still make.
+///
+/// Each right is stored as the FILE of the rook it castles with (0 = a … 7 = h),
+/// or `nil` once the right is gone. In standard chess those files are always 7
+/// and 0, and the four `Bool` views below are all a caller needs; Chess960
+/// reads the files. Two positions whose rights agree compare equal whatever
+/// rook a lost right once named.
+public struct CastlingRights: Equatable, Hashable, Sendable {
+    public var whiteKingsideRookFile: Int?
+    public var whiteQueensideRookFile: Int?
+    public var blackKingsideRookFile: Int?
+    public var blackQueensideRookFile: Int?
+
+    public var whiteKingside: Bool {
+        get { whiteKingsideRookFile != nil }
+        set { whiteKingsideRookFile = newValue ? (whiteKingsideRookFile ?? 7) : nil }
+    }
+    public var whiteQueenside: Bool {
+        get { whiteQueensideRookFile != nil }
+        set { whiteQueensideRookFile = newValue ? (whiteQueensideRookFile ?? 0) : nil }
+    }
+    public var blackKingside: Bool {
+        get { blackKingsideRookFile != nil }
+        set { blackKingsideRookFile = newValue ? (blackKingsideRookFile ?? 7) : nil }
+    }
+    public var blackQueenside: Bool {
+        get { blackQueensideRookFile != nil }
+        set { blackQueensideRookFile = newValue ? (blackQueensideRookFile ?? 0) : nil }
+    }
+
+    /// Standard rights: the kingside rook on the h-file, the queenside rook on
+    /// the a-file.
     public init(
         whiteKingside: Bool = true,
         whiteQueenside: Bool = true,
         blackKingside: Bool = true,
         blackQueenside: Bool = true
     ) {
-        self.whiteKingside = whiteKingside
-        self.whiteQueenside = whiteQueenside
-        self.blackKingside = blackKingside
-        self.blackQueenside = blackQueenside
+        self.whiteKingsideRookFile = whiteKingside ? 7 : nil
+        self.whiteQueensideRookFile = whiteQueenside ? 0 : nil
+        self.blackKingsideRookFile = blackKingside ? 7 : nil
+        self.blackQueensideRookFile = blackQueenside ? 0 : nil
+    }
+
+    /// Rights naming each castling rook's file, for Chess960. `nil` is no right.
+    public init(
+        whiteKingsideRookFile: Int?,
+        whiteQueensideRookFile: Int?,
+        blackKingsideRookFile: Int?,
+        blackQueensideRookFile: Int?
+    ) {
+        self.whiteKingsideRookFile = whiteKingsideRookFile
+        self.whiteQueensideRookFile = whiteQueensideRookFile
+        self.blackKingsideRookFile = blackKingsideRookFile
+        self.blackQueensideRookFile = blackQueensideRookFile
     }
 
     public static let none = CastlingRights(
@@ -274,6 +356,83 @@ public struct CastlingRights: Equatable, Hashable, Codable, Sendable {
         blackKingside: false,
         blackQueenside: false
     )
+
+    /// The rook file of one right, or `nil` when it is gone.
+    public func rookFile(for color: PieceColor, kingside: Bool) -> Int? {
+        switch (color, kingside) {
+        case (.white, true): whiteKingsideRookFile
+        case (.white, false): whiteQueensideRookFile
+        case (.black, true): blackKingsideRookFile
+        case (.black, false): blackQueensideRookFile
+        }
+    }
+
+    mutating func setRookFile(_ file: Int?, for color: PieceColor, kingside: Bool) {
+        switch (color, kingside) {
+        case (.white, true): whiteKingsideRookFile = file
+        case (.white, false): whiteQueensideRookFile = file
+        case (.black, true): blackKingsideRookFile = file
+        case (.black, false): blackQueensideRookFile = file
+        }
+    }
+
+    /// Drops whichever right castles with a rook standing on `square`: that rook
+    /// moved, or was captured there.
+    mutating func clearRight(withRookOn square: Square) {
+        let color: PieceColor
+        switch square.rank {
+        case 0: color = .white
+        case 7: color = .black
+        default: return
+        }
+        for kingside in [true, false] where rookFile(for: color, kingside: kingside) == square.file {
+            setRookFile(nil, for: color, kingside: kingside)
+        }
+    }
+}
+
+// STORED FORMAT. Synthesized `Codable` wrote the four `Bool` keys, in this
+// order, and nothing else; a right on its standard file (h kingside, a
+// queenside) still encodes exactly that, so standard data is byte-identical.
+// A Chess960 rook on any other file adds one `…RookFile` key. A decoder from
+// before Chess960 ignores that key and reads the corner file instead.
+extension CastlingRights: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case whiteKingside, whiteQueenside, blackKingside, blackQueenside
+        case whiteKingsideRookFile, whiteQueensideRookFile, blackKingsideRookFile, blackQueensideRookFile
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        func file(_ flag: CodingKeys, _ fileKey: CodingKeys, standard: Int) throws -> Int? {
+            guard try values.decode(Bool.self, forKey: flag) else { return nil }
+            let file = try values.decodeIfPresent(Int.self, forKey: fileKey) ?? standard
+            guard (0..<8).contains(file) else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: fileKey, in: values, debugDescription: "rook file \(file) is not 0…7")
+            }
+            return file
+        }
+        whiteKingsideRookFile = try file(.whiteKingside, .whiteKingsideRookFile, standard: 7)
+        whiteQueensideRookFile = try file(.whiteQueenside, .whiteQueensideRookFile, standard: 0)
+        blackKingsideRookFile = try file(.blackKingside, .blackKingsideRookFile, standard: 7)
+        blackQueensideRookFile = try file(.blackQueenside, .blackQueensideRookFile, standard: 0)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(whiteKingside, forKey: .whiteKingside)
+        try values.encode(whiteQueenside, forKey: .whiteQueenside)
+        try values.encode(blackKingside, forKey: .blackKingside)
+        try values.encode(blackQueenside, forKey: .blackQueenside)
+        func extra(_ file: Int?, standard: Int, _ key: CodingKeys) throws {
+            if let file, file != standard { try values.encode(file, forKey: key) }
+        }
+        try extra(whiteKingsideRookFile, standard: 7, .whiteKingsideRookFile)
+        try extra(whiteQueensideRookFile, standard: 0, .whiteQueensideRookFile)
+        try extra(blackKingsideRookFile, standard: 7, .blackKingsideRookFile)
+        try extra(blackQueensideRookFile, standard: 0, .blackQueensideRookFile)
+    }
 }
 
 public struct Move: Equatable, Hashable, Sendable {
@@ -284,6 +443,14 @@ public struct Move: Equatable, Hashable, Sendable {
     public let promotion: PieceType?
     public let isEnPassant: Bool
     public let isCastling: Bool
+    /// The square of the rook a Chess960 castle moves, or `nil`.
+    ///
+    /// Set only on castles generated in a ``ChessVariant/chess960`` position.
+    /// ``to`` stays the king's destination (the g- or c-file) in both variants;
+    /// this names the rook, which ``uci`` writes as the destination
+    /// (king takes own rook, `e1h1`), as engines expect under `UCI_Chess960`.
+    /// Standard castles leave it `nil`: their rook is on the corner.
+    public let castlingRookSquare: Square?
 
     public init(
         from: Square,
@@ -292,7 +459,8 @@ public struct Move: Equatable, Hashable, Sendable {
         capturedPiece: PieceType? = nil,
         promotion: PieceType? = nil,
         isEnPassant: Bool = false,
-        isCastling: Bool = false
+        isCastling: Bool = false,
+        castlingRookSquare: Square? = nil
     ) {
         self.from = from
         self.to = to
@@ -301,10 +469,13 @@ public struct Move: Equatable, Hashable, Sendable {
         self.promotion = promotion
         self.isEnPassant = isEnPassant
         self.isCastling = isCastling
+        self.castlingRookSquare = isCastling ? castlingRookSquare : nil
     }
 
+    /// The move in UCI coordinates. A Chess960 castle is written as the king
+    /// taking its own rook (`e1h1`), the `UCI_Chess960` convention.
     public var uci: String {
-        var s = from.algebraic + to.algebraic
+        var s = from.algebraic + (castlingRookSquare ?? to).algebraic
         if let promo = promotion {
             switch promo {
             case .queen: s += "q"
@@ -331,12 +502,15 @@ extension Move {
     /// Returns `nil` for a move flagged as castling whose destination is
     /// neither file — a malformed move describes no rook travel, and inventing
     /// one would move a piece that should not move.
+    ///
+    /// A Chess960 castle names its rook in ``castlingRookSquare``; the rook
+    /// still lands on the f- or d-file beside the king.
     public var castlingRookTravel: (from: Square, to: Square)? {
         guard isCastling else { return nil }
         let rank = to.rank
         switch to.file {
-        case 6:  return (Square(file: 7, rank: rank), Square(file: 5, rank: rank))
-        case 2:  return (Square(file: 0, rank: rank), Square(file: 3, rank: rank))
+        case 6:  return (castlingRookSquare ?? Square(file: 7, rank: rank), Square(file: 5, rank: rank))
+        case 2:  return (castlingRookSquare ?? Square(file: 0, rank: rank), Square(file: 3, rank: rank))
         default: return nil
         }
     }
@@ -440,6 +614,12 @@ public struct Position: Equatable, Sendable {
     public var fullmoveNumber: Int
     public var whiteKingSquare = Square(file: 4, rank: 0)
     public var blackKingSquare = Square(file: 4, rank: 7)
+    /// The rules this position is played under. Standard unless set, read
+    /// by ``init(fen:variant:)`` with ``ChessVariant/chess960``, or made by
+    /// ``chess960(startPosition:)``. It decides
+    /// how castling is generated and written; ``fen`` and ``positionKey`` do
+    /// not carry it, so pass it back to ``init(fen:variant:)`` when restoring.
+    public var variant: ChessVariant = .standard
 
     public init() {
         board = Array(repeating: nil, count: 64)
@@ -483,7 +663,7 @@ public struct Position: Equatable, Sendable {
     /// — i.e. everything that defines position identity. `fen` appends the two
     /// counters; `positionKey` stops here. Shared so `positionKey` builds the key
     /// directly instead of formatting the whole FEN and splitting it back apart.
-    private func appendPositionFields(to result: inout String) {
+    private func appendPositionFields(to result: inout String, shredder: Bool = false) {
         for rank in stride(from: 7, through: 0, by: -1) {
             if rank < 7 { result += "/" }
             var empty = 0
@@ -502,15 +682,73 @@ public struct Position: Equatable, Sendable {
         result += activeColor == .white ? "w" : "b"
         result += " "
 
-        var hasCastling = false
-        if castlingRights.whiteKingside { result += "K"; hasCastling = true }
-        if castlingRights.whiteQueenside { result += "Q"; hasCastling = true }
-        if castlingRights.blackKingside { result += "k"; hasCastling = true }
-        if castlingRights.blackQueenside { result += "q"; hasCastling = true }
-        if !hasCastling { result += "-" }
+        appendCastlingField(to: &result, shredder: shredder)
 
         result += " "
         result += enPassantTarget?.algebraic ?? "-"
+    }
+
+    /// The castling field. Standard positions write `KQkq` exactly as they
+    /// always have. Chess960 positions write X-FEN: `K`/`Q` (`k`/`q`) when the
+    /// castling rook is the outermost rook on that side of the king, which is
+    /// what a reader of `K` assumes, and the rook's file letter otherwise
+    /// (upper case for White). Shredder-FEN writes the file letter always.
+    private func appendCastlingField(to result: inout String, shredder: Bool) {
+        if variant == .standard && !shredder {
+            var hasCastling = false
+            if castlingRights.whiteKingside { result += "K"; hasCastling = true }
+            if castlingRights.whiteQueenside { result += "Q"; hasCastling = true }
+            if castlingRights.blackKingside { result += "k"; hasCastling = true }
+            if castlingRights.blackQueenside { result += "q"; hasCastling = true }
+            if !hasCastling { result += "-" }
+            return
+        }
+        var hasCastling = false
+        for (color, kingside, letter) in [(PieceColor.white, true, "K"), (.white, false, "Q"),
+                                          (.black, true, "k"), (.black, false, "q")] {
+            guard let file = castlingRights.rookFile(for: color, kingside: kingside) else { continue }
+            hasCastling = true
+            if !shredder && outermostRookFile(for: color, kingside: kingside) == file {
+                result += letter
+            } else {
+                let fileLetter = String(Square(file: file, rank: 0).fileChar)
+                result += color == .white ? fileLetter.uppercased() : fileLetter
+            }
+        }
+        if !hasCastling { result += "-" }
+    }
+
+    /// The file of `color`'s king when it stands on its back rank.
+    func homeKingFile(_ color: PieceColor) -> Int? {
+        let square = color == .white ? whiteKingSquare : blackKingSquare
+        guard square.rank == (color == .white ? 0 : 7),
+              self[square] == Piece(type: .king, color: color) else { return nil }
+        return square.file
+    }
+
+    /// The rook an X-FEN `K` or `Q` names: `color`'s rook on its back rank
+    /// nearest the corner on that side of the king (the whole rank when the
+    /// king is not on it).
+    private func outermostRookFile(for color: PieceColor, kingside: Bool) -> Int? {
+        let rank = color == .white ? 0 : 7
+        let kingFile = homeKingFile(color)
+        let files: [Int] = kingside
+            ? Array(stride(from: 7, to: kingFile ?? -1, by: -1))
+            : Array(stride(from: 0, to: kingFile ?? 8, by: 1))
+        return files.first { self[Square(file: $0, rank: rank)] == Piece(type: .rook, color: color) }
+    }
+
+    /// The FEN with a Shredder-FEN castling field: each right as its rook's
+    /// file letter (`HAha` for the standard start). Engines in `UCI_Chess960`
+    /// mode read it, as they read ``fen``. Read it back with
+    /// ``init(fen:variant:)`` and ``ChessVariant/chess960``; ``init(fen:)``
+    /// rejects it.
+    public var shredderFEN: String {
+        var result = ""
+        result.reserveCapacity(80)
+        appendPositionFields(to: &result, shredder: true)
+        result += " \(halfmoveClock) \(fullmoveNumber)"
+        return result
     }
 
     public var fen: String {
@@ -547,7 +785,20 @@ public struct Position: Equatable, Sendable {
         return normalized.positionKey
     }
 
+    /// Reads a FEN as a standard position. The castling field must be `-` or
+    /// letters from `KQkq`; a field naming rook files (Shredder-FEN `HAha`, or
+    /// an X-FEN file letter) is rejected. A Chess960 FEN is read only through
+    /// ``init(fen:variant:)`` with ``ChessVariant/chess960``.
     public init?(fen: String) {
+        self.init(fen: fen, variant: .standard)
+    }
+
+    /// Reads a FEN under `variant`. With ``ChessVariant/chess960`` a `K`/`Q`
+    /// castling letter names the outermost rook on that side of the king
+    /// (X-FEN), and file letters (`A`–`H`, `a`–`h`) name the rook directly
+    /// (Shredder-FEN). With ``ChessVariant/standard`` this is ``init(fen:)``:
+    /// file letters are rejected, so 960 is never inferred from a FEN.
+    public init?(fen: String, variant: ChessVariant) {
         let parts = fen.split(whereSeparator: \.isWhitespace)
         // Accept either a complete six-field FEN or the four-field prefix
         // `positionKey` produces (placement, side, castling, en passant). A
@@ -596,19 +847,49 @@ public struct Position: Equatable, Sendable {
         }
 
         let castling = String(parts[2])
-        if castling != "-" {
-            let rights = Set(castling)
-            guard !castling.isEmpty,
-                  rights.isSubset(of: Set("KQkq")),
-                  rights.count == castling.count
-            else { return nil }
+        self.variant = variant
+        if self.variant == .standard {
+            if castling != "-" {
+                let rights = Set(castling)
+                guard !castling.isEmpty,
+                      rights.isSubset(of: Set("KQkq")),
+                      rights.count == castling.count
+                else { return nil }
+            }
+            castlingRights = CastlingRights(
+                whiteKingside: castling.contains("K"),
+                whiteQueenside: castling.contains("Q"),
+                blackKingside: castling.contains("k"),
+                blackQueenside: castling.contains("q")
+            )
+        } else {
+            castlingRights = .none
+            if castling != "-" {
+                for ch in castling {
+                    let color: PieceColor = ch.isUppercase ? .white : .black
+                    let kingside: Bool
+                    let file: Int
+                    switch ch {
+                    case "K", "Q", "k", "q":
+                        kingside = ch == "K" || ch == "k"
+                        // A right with no rook to name stays on its corner, as
+                        // a standard FEN's would; generation checks the rook.
+                        file = outermostRookFile(for: color, kingside: kingside) ?? (kingside ? 7 : 0)
+                    case "A"..."H", "a"..."h":
+                        guard let ascii = ch.lowercased().first?.asciiValue else { return nil }
+                        file = Int(ascii) - 97
+                        let kingFile = homeKingFile(color) ?? 4
+                        guard file != kingFile else { return nil }
+                        kingside = file > kingFile
+                    default:
+                        return nil
+                    }
+                    // One right per side and colour: "KH", "AQ" or "KK" is two.
+                    guard castlingRights.rookFile(for: color, kingside: kingside) == nil else { return nil }
+                    castlingRights.setRookFile(file, for: color, kingside: kingside)
+                }
+            }
         }
-        castlingRights = CastlingRights(
-            whiteKingside: castling.contains("K"),
-            whiteQueenside: castling.contains("Q"),
-            blackKingside: castling.contains("k"),
-            blackQueenside: castling.contains("q")
-        )
 
         if parts[3] != "-" {
             guard let target = Square(algebraic: String(parts[3])),
@@ -659,6 +940,44 @@ public struct Position: Equatable, Sendable {
         return pos
     }
 
+    /// Chess960 start position `number` (0…959) in the standard Scharnagl
+    /// numbering, with every castling right; `nil` outside that range.
+    /// Number 518 is the standard setup, played under Chess960 castling rules.
+    public static func chess960(startPosition number: Int) -> Position? {
+        guard (0..<960).contains(number) else { return nil }
+        var rank: [PieceType?] = Array(repeating: nil, count: 8)
+        var n = number
+        rank[2 * (n % 4) + 1] = .bishop; n /= 4      // light-squared bishop: b, d, f, h
+        rank[2 * (n % 4)] = .bishop; n /= 4          // dark-squared bishop: a, c, e, g
+        func place(_ type: PieceType, onEmpty index: Int) {
+            let file = rank.indices.filter { rank[$0] == nil }[index]
+            rank[file] = type
+        }
+        place(.queen, onEmpty: n % 6); n /= 6
+        let knights = [(0, 1), (0, 2), (0, 3), (0, 4), (1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4)][n]
+        place(.knight, onEmpty: knights.1)           // the later one first, so the earlier index holds
+        place(.knight, onEmpty: knights.0)
+        place(.rook, onEmpty: 0)
+        place(.king, onEmpty: 0)
+        place(.rook, onEmpty: 0)
+
+        var pos = Position()
+        pos.variant = .chess960
+        for (file, type) in rank.enumerated() {
+            guard let type else { return nil }
+            pos[Square(file: file, rank: 0)] = Piece(type: type, color: .white)
+            pos[Square(file: file, rank: 7)] = Piece(type: type, color: .black)
+            pos[Square(file: file, rank: 1)] = Piece(type: .pawn, color: .white)
+            pos[Square(file: file, rank: 6)] = Piece(type: .pawn, color: .black)
+        }
+        let rooks = rank.indices.filter { rank[$0] == .rook }
+        pos.castlingRights = CastlingRights(
+            whiteKingsideRookFile: rooks[1], whiteQueensideRookFile: rooks[0],
+            blackKingsideRookFile: rooks[1], blackQueensideRookFile: rooks[0]
+        )
+        return pos
+    }
+
     /// The FEN with its metadata fields made consistent with the piece
     /// placement.
     ///
@@ -687,23 +1006,28 @@ public struct Position: Equatable, Sendable {
     }
 
     /// The castling rights the placement can support: each right survives only
-    /// while its king and rook stand on their start squares.
+    /// while its king and rook stand on their start squares. In standard
+    /// chess that is the king on e1/e8 and the rook in the corner; in Chess960
+    /// the king anywhere on its back rank and the named rook on that side of it.
     var sanitizedCastlingRights: CastlingRights {
-        let whiteKing = Square(file: 4, rank: 0)
-        let blackKing = Square(file: 4, rank: 7)
-        let whiteKingOnHome = self[whiteKing] == Piece(type: .king, color: .white)
-        let blackKingOnHome = self[blackKing] == Piece(type: .king, color: .black)
-
-        func rookOn(_ file: Int, _ rank: Int, color: PieceColor) -> Bool {
-            self[Square(file: file, rank: rank)] == Piece(type: .rook, color: color)
+        var kept = CastlingRights.none
+        for color in [PieceColor.white, .black] {
+            for kingside in [true, false] {
+                guard let file = castlingRights.rookFile(for: color, kingside: kingside) else { continue }
+                let rank = color == .white ? 0 : 7
+                if variant == .standard {
+                    guard self[Square(file: 4, rank: rank)] == Piece(type: .king, color: color),
+                          file == (kingside ? 7 : 0) else { continue }
+                } else {
+                    guard let kingFile = homeKingFile(color),
+                          kingside ? file > kingFile : file < kingFile else { continue }
+                }
+                let rook = Square(file: file, rank: rank)
+                guard self[rook] == Piece(type: .rook, color: color) else { continue }
+                kept.setRookFile(file, for: color, kingside: kingside)
+            }
         }
-
-        return CastlingRights(
-            whiteKingside:  castlingRights.whiteKingside  && whiteKingOnHome && rookOn(7, 0, color: .white),
-            whiteQueenside: castlingRights.whiteQueenside && whiteKingOnHome && rookOn(0, 0, color: .white),
-            blackKingside:  castlingRights.blackKingside  && blackKingOnHome && rookOn(7, 7, color: .black),
-            blackQueenside: castlingRights.blackQueenside && blackKingOnHome && rookOn(0, 7, color: .black)
-        )
+        return kept
     }
 
     private var sanitizedEnPassantTarget: Square? {

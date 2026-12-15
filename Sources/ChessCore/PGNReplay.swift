@@ -617,7 +617,7 @@ extension PGNParser {
             } else if let start {
                 // A FEN start is the position a game reads back from that FEN.
                 if input.tags["FEN"]?.isEmpty == false {
-                    treeStart = Position(fen: start.fen)
+                    treeStart = Position(fen: start.fen, variant: start.variant)
                     if treeStart == nil { outcome.treeError = .invalidFEN(input.tags["FEN"] ?? "") }
                 } else {
                     treeStart = start

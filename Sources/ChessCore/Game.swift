@@ -456,8 +456,19 @@ public final class Game {
         treeMutationCount &+= treeMutations
     }
 
+    /// The rules the game is played under: its start position's variant.
+    public var variant: ChessVariant { startPosition.variant }
+
     public func loadFEN(_ fen: String) -> Bool {
-        guard let pos = Position(fen: fen) else { return false }
+        loadFEN(fen, variant: .standard)
+    }
+
+    /// Starts a new game from `fen` read under `variant`; see
+    /// ``Position/init(fen:variant:)``. Pass the FEN of
+    /// ``Position/chess960(startPosition:)`` with ``ChessVariant/chess960``
+    /// to start a Chess960 game.
+    public func loadFEN(_ fen: String, variant: ChessVariant) -> Bool {
+        guard let pos = Position(fen: fen, variant: variant) else { return false }
         startPosition = pos
         position = pos
         rootChildren = []

@@ -53,6 +53,24 @@ public enum PGNLexical {
         return comment
     }
 
+    /// ``advanceBraceComment(_:across:)`` over bytes `line` of `text`.
+    static func advanceBraceComment(_ inComment: Bool, across text: PGNCharacters, _ line: Range<Int>) -> Bool {
+        var comment = inComment
+        var i = line.lowerBound
+        while i < line.upperBound {
+            let (next, kind) = text.character(at: i, end: line.upperBound)
+            if comment {
+                if kind == 0x7D /* } */ { comment = false }
+            } else if kind == 0x7B /* { */ {
+                comment = true
+            } else if kind == 0x3B /* ; */ {
+                break
+            }
+            i = next
+        }
+        return comment
+    }
+
     /// Whether `trimmed` is a single self-contained `{...}` brace comment with
     /// no closing brace before its final character.
     public static func isSingleBraceComment<S: StringProtocol>(_ trimmed: S) -> Bool {
