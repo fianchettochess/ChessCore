@@ -185,10 +185,39 @@ extension PGNParser {
     }
 
     static func isReportNoise(_ san: String) -> Bool {
+        if let ascii = asciiIsReportNoise(san) { return ascii }
         let cleaned = MoveAnnotation.extract(from: san).cleaned
         return isMoveTextNoise(cleaned) || (!cleaned.isEmpty && cleaned.allSatisfy { $0.isASCII && $0.isNumber })
             || isNumberedEllipsis(cleaned)
             || cleaned == "1/2" || cleaned == "½-½"
+    }
+
+    /// The ASCII-only words of ``moveTextMarkup``: no other can equal an
+    /// ASCII word.
+    private static let asciiMoveTextMarkup: [[UInt8]] = moveTextMarkup.filter(\.utf8.isASCIIBytes).map { Array($0.utf8) }
+
+    /// ``isReportNoise(_:)`` read from the bytes of a word whose every
+    /// character is one ASCII byte, or `nil` for any other word. There the
+    /// annotation suffixes are bytes, `isNumber` is the ASCII digits, and the
+    /// ellipsis and `½` forms cannot occur.
+    private static func asciiIsReportNoise(_ san: String) -> Bool? {
+        let read = san.utf8.withContiguousStorageIfAvailable { bytes -> Bool? in
+            for byte in bytes where byte >= 0x80 || byte == 0x0D { return nil }
+            // `MoveAnnotation.extract(from:)`: two-mark suffixes first.
+            var count = bytes.count
+            if count >= 2, (bytes[count - 1] == 0x21 || bytes[count - 1] == 0x3F),
+               (bytes[count - 2] == 0x21 || bytes[count - 2] == 0x3F) {
+                count -= 2
+            } else if count >= 1, bytes[count - 1] == 0x21 || bytes[count - 1] == 0x3F {
+                count -= 1
+            }
+            let cleaned = UnsafeBufferPointer(rebasing: bytes[0..<count])
+            if cleaned.isEmpty || cleaned.allSatisfy({ $0 == 0x2E }) { return true }
+            if asciiMoveTextMarkup.contains(where: { $0.elementsEqual(cleaned) }) { return true }
+            if cleaned.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) { return true }
+            return cleaned.elementsEqual("1/2".utf8)
+        }
+        return read ?? nil
     }
 
     static func isNumberedEllipsis(_ word: String) -> Bool {
@@ -198,7 +227,23 @@ extension PGNParser {
     }
 
     // Mirrors the comment reader only for loss accounting; it never changes what it reads.
+    // Its verdict gates `canReplaceStoredText`; the byte reader gives the same verdicts.
     static func commentLosesText(_ text: String, node: PGNTree.Node) -> Bool {
+        if let bytes = plainCommentBytes(text) { return plainCommentLosesText(bytes, node: node) }
+        return textCommentLosesText(text, node: node)
+    }
+
+    /// Whether a comment's evaluation, clock or best move differs from what the node already holds.
+    static func commentContradicts(_ node: PGNTree.Node, _ parsed: EngineComment) -> Bool {
+        if let eval = parsed.eval, let old = node.engineEval, eval != old { return true }
+        if let clock = parsed.clockSeconds, let old = node.clockSeconds, clock != old { return true }
+        if let best = parsed.bestMove, let old = node.engineBestMoveUCI,
+           (UCIParser.sanToUCI(best, in: node.positionBefore) ?? best) != old { return true }
+        return false
+    }
+
+    /// ``commentLosesText(_:node:)`` for comments the byte reader leaves to `String`.
+    static func textCommentLosesText(_ text: String, node: PGNTree.Node) -> Bool {
         func matches(_ value: String, _ pattern: String) -> Bool {
             value.range(of: pattern, options: .regularExpression) != nil
         }
@@ -207,10 +252,7 @@ extension PGNParser {
         if count("[%eval") > 1 || count("[%clk") > 1 { return true }
         if matches(text, #"\[%clk\s+\d+:\d{2}:\d{2}(?:\.\d+)?\]"#) && parsed.clockSeconds == nil { return true }
         if let best = parsed.bestMove, !matches(best, #"^(?:[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=?[QRBNqrbn])?|O-O(?:-O)?|0-0(?:-0)?|[a-h][1-8][a-h][1-8][qrbn]?)[+#]?[!?]*$"#) { return true }
-        if let eval = parsed.eval, let old = node.engineEval, eval != old { return true }
-        if let clock = parsed.clockSeconds, let old = node.clockSeconds, clock != old { return true }
-        if let best = parsed.bestMove, let old = node.engineBestMoveUCI,
-           (UCIParser.sanToUCI(best, in: node.positionBefore) ?? best) != old { return true }
+        if commentContradicts(node, parsed) { return true }
         // Strip tags first: a clock and a bare mate can share a semicolon part.
         let withoutTags = text.replacingOccurrences(of: #"\[%(?:eval|clk)[^\]]*\]"#, with: "", options: .regularExpression)
         var evals: [String] = []
@@ -476,6 +518,9 @@ extension PGNExporter {
         tags["White"] = "Player 1"
         tags["Black"] = "Player 2"
         tags["Result"] = resultString(for: game)
+        if let variant = game.variant.pgnVariantTag {
+            tags["Variant"] = variant
+        }
         if game.startPosition != .initial() {
             tags["SetUp"] = "1"
             tags["FEN"] = game.startPosition.fen

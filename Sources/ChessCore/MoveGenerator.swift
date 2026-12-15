@@ -19,6 +19,13 @@ public enum MoveGenerator {
         return board.legalMoves()
     }
 
+    /// The legal moves of `piece` that land on `target` (``Move/to``).
+    ///
+    /// In Chess960 a king step and a castle can share a destination: with the
+    /// king on f1 and its rook on h1, both `Kg1` and `O-O` put the king on g1,
+    /// so `piece: .king, to: g1` returns both. Tell them apart by
+    /// ``Move/isCastling`` (or ``Move/castlingRookSquare``); SAN writes the
+    /// castle as `O-O` / `O-O-O`, never as a king move.
     public static func findLegalMoves(for position: Position, piece: PieceType, to target: Square) -> [Move] {
         // Filter the full legal-move list. Behaviorally identical to generating
         // per-piece pseudo-legal moves and filtering, but reuses the cached,
@@ -69,18 +76,19 @@ public enum MoveGenerator {
         // f/d. Reject the move whole, before any mutation, matching the
         // silent-no-op convention of the missing-mover guard above.
         if move.isCastling {
-            let rookFile: Int
-            switch move.to.file {
-            case 6: rookFile = 7
-            case 2: rookFile = 0
-            default: return
-            }
-            guard let corner = position[Square(file: rookFile, rank: move.to.rank)],
+            guard let rook = move.castlingRookTravel,
+                  let corner = position[rook.from],
                   corner.type == .rook, corner.color == piece.color else { return }
+            // Lift both pieces before placing either: in Chess960 the king can
+            // land where its rook stood, or the rook where the king stood.
+            position[move.from] = nil
+            position[rook.from] = nil
+            position[move.to] = piece
+            position[rook.to] = corner
+        } else {
+            position[move.to] = piece
+            position[move.from] = nil
         }
-
-        position[move.to] = piece
-        position[move.from] = nil
 
         if let promoType = move.promotion {
             position[move.to] = Piece(type: promoType, color: piece.color)
@@ -89,13 +97,6 @@ public enum MoveGenerator {
         if move.isEnPassant {
             let capturedRank = piece.color == .white ? move.to.rank - 1 : move.to.rank + 1
             position[Square(file: move.to.file, rank: capturedRank)] = nil
-        }
-
-        // The rook squares are stated once, on Move, so that applying a castle
-        // here and drawing or undoing one elsewhere cannot disagree.
-        if let rook = move.castlingRookTravel {
-            position[rook.to] = position[rook.from]
-            position[rook.from] = nil
         }
 
         if piece.type == .pawn && abs(move.to.rank - move.from.rank) == 2 {
@@ -119,24 +120,12 @@ public enum MoveGenerator {
             }
         }
 
+        // A right ends when its rook leaves its start square, or is captured
+        // there. The rights name each rook's file (a and h in standard chess).
         if piece.type == .rook {
-            switch move.from {
-            case Square(file: 0, rank: 0): position.castlingRights.whiteQueenside = false
-            case Square(file: 7, rank: 0): position.castlingRights.whiteKingside = false
-            case Square(file: 0, rank: 7): position.castlingRights.blackQueenside = false
-            case Square(file: 7, rank: 7): position.castlingRights.blackKingside = false
-            default: break
-            }
+            position.castlingRights.clearRight(withRookOn: move.from)
         }
-
-        // Rook captured on its home square
-        switch move.to {
-        case Square(file: 0, rank: 0): position.castlingRights.whiteQueenside = false
-        case Square(file: 7, rank: 0): position.castlingRights.whiteKingside = false
-        case Square(file: 0, rank: 7): position.castlingRights.blackQueenside = false
-        case Square(file: 7, rank: 7): position.castlingRights.blackKingside = false
-        default: break
-        }
+        position.castlingRights.clearRight(withRookOn: move.to)
 
         if piece.type == .pawn || move.capturedPiece != nil {
             position.halfmoveClock = 0
@@ -334,6 +323,7 @@ struct BitBoard {
 
     let side: Int            // 0 = white to move, 1 = black
     let castling: CastlingRights
+    let chess960: Bool
     let epSquare: Int        // en-passant target square index, or -1
 
     static let m = Magics.shared
@@ -365,6 +355,7 @@ struct BitBoard {
     init(_ position: Position) {
         self.side = position.activeColor == .white ? 0 : 1
         self.castling = position.castlingRights
+        self.chess960 = position.variant == .chess960
         self.epSquare = position.enPassantTarget?.index ?? -1
 
         let board = position.board
@@ -408,54 +399,14 @@ struct BitBoard {
         return moves
     }
 
-    /// Castling-only fast path. Mirrors `kingMoves` castling branch + `isLegal`
-    /// filter for castling moves only — zero pawn/knight/slider generation.
+    /// Castling-only fast path: the same `castlingMoves` generation and
+    /// `isLegal` filter `legalMoves()` applies, with no other pieces generated.
     func legalCastlingUCIs() -> Set<String> {
-        let us = side
-        let them = us ^ 1
-        let homeRank = us == 0 ? 0 : 7
-        let kingSq   = homeRank * 8 + 4
-
-        // King must be on the standard home square and have at least one right.
-        guard pieces[us, 0] & bit(kingSq) != 0 else { return [] }
-        let kingside  = us == 0 ? castling.whiteKingside  : castling.blackKingside
-        let queenside = us == 0 ? castling.whiteQueenside : castling.blackQueenside
-        guard kingside || queenside else { return [] }
-
-        let from = Square.fromIndex(kingSq)
+        var kings = pieces[side, 0]
         var pseudo: [Move] = []
-
-        // Replicate kingMoves castling generation exactly (friendly rook on
-        // the corner + path empty + no attacks on king's current square /
-        // transit squares / landing square):
-        if kingside && pieces[us, 2] & bit(homeRank * 8 + 7) != 0 {
-            let fSq = homeRank * 8 + 5
-            let gSq = homeRank * 8 + 6
-            if allOcc & bit(fSq) == 0 && allOcc & bit(gSq) == 0
-                && !isAttackedIdx(kingSq, by: them)
-                && !isAttackedIdx(fSq, by: them)
-                && !isAttackedIdx(gSq, by: them) {
-                pseudo.append(Move(from: from, to: Square.fromIndex(gSq),
-                                   piece: .king, isCastling: true))
-            }
+        while kings != 0 {
+            castlingMoves(kingSquare: popLSB(&kings), into: &pseudo)
         }
-        if queenside && pieces[us, 2] & bit(homeRank * 8 + 0) != 0 {
-            let dSq = homeRank * 8 + 3
-            let cSq = homeRank * 8 + 2
-            let bSq = homeRank * 8 + 1
-            if allOcc & bit(dSq) == 0 && allOcc & bit(cSq) == 0 && allOcc & bit(bSq) == 0
-                && !isAttackedIdx(kingSq, by: them)
-                && !isAttackedIdx(dSq, by: them)
-                && !isAttackedIdx(cSq, by: them) {
-                pseudo.append(Move(from: from, to: Square.fromIndex(cSq),
-                                   piece: .king, isCastling: true))
-            }
-        }
-
-        // Run each candidate through the same isLegal inline make+check that
-        // legalMoves() uses — this catches the (rare) case where moving the
-        // rook to its post-castle square unmasks an attacker on the king's
-        // landing square.
         var result = Set<String>()
         for move in pseudo where isLegal(move) {
             result.insert(move.uci)
@@ -484,6 +435,23 @@ struct BitBoard {
         let them = us ^ 1
         let fromI = move.from.index
         let toI = move.to.index
+
+        // Castling moves king and rook together. Lift both before placing
+        // either: in Chess960 one can land where the other stood.
+        if move.isCastling {
+            // Defensive: fail legality outright when the move is malformed or
+            // OUR rook is not where it says. A hand-constructed castle that
+            // bypassed generation (which does verify the rook) must not have a
+            // phantom rook OR'd into the check test.
+            guard move.piece == .king, let travel = move.castlingRookTravel else { return false }
+            let rookFrom = travel.from.index
+            let rookTo = travel.to.index
+            guard pieces[us, 0] & bit(fromI) != 0, pieces[us, 2] & bit(rookFrom) != 0 else { return false }
+            pieces[us, 0] = (pieces[us, 0] & ~bit(fromI)) | bit(toI)
+            pieces[us, 2] = (pieces[us, 2] & ~bit(rookFrom)) | bit(rookTo)
+            occAll = (occAll & ~(bit(fromI) | bit(rookFrom))) | bit(toI) | bit(rookTo)
+            return !squareAttacked(lsbIndex(pieces[us, 0]), byColor: them, pieces: pieces, occAll: occAll)
+        }
         let pType = BitBoard.typeIndex(move.piece)
 
         // Remove mover from origin.
@@ -509,31 +477,6 @@ struct BitBoard {
             pieces[us, pType] = pieces[us, pType] | (bit(toI))
         }
         occAll = occAll | (bit(toI))
-
-        // Move the rook for castling so its new square is considered.
-        if move.isCastling {
-            let rank = toI / 8
-            let rookFrom: Int
-            let rookTo: Int
-            if toI % 8 == 6 { // kingside: h-rook -> f
-                rookFrom = rank * 8 + 7
-                rookTo = rank * 8 + 5
-            } else if toI % 8 == 2 { // queenside: a-rook -> d
-                rookFrom = rank * 8 + 0
-                rookTo = rank * 8 + 3
-            } else {
-                return false // malformed castle destination
-            }
-            // Defensive: fail legality outright when OUR rook is not on
-            // the corner. Previously the |= below OR'd a PHANTOM rook bit
-            // into the check test for hand-constructed castles that bypassed
-            // generation (which does verify the rook).
-            guard pieces[us, 2] & bit(rookFrom) != 0 else { return false }
-            pieces[us, 2] = pieces[us, 2] & (~bit(rookFrom))
-            pieces[us, 2] = pieces[us, 2] | (bit(rookTo))
-            occAll = occAll & (~bit(rookFrom))
-            occAll = occAll | (bit(rookTo))
-        }
 
         let kingBoard = pieces[us, 0]
         // A legal position always has a king; guard defensively so a degenerate
@@ -690,40 +633,59 @@ struct BitBoard {
             moves.append(Move(from: from, to: Square.fromIndex(toI), piece: .king, capturedPiece: captured))
         }
 
-        // Castling — only from the king's home square, mirroring the mailbox
-        // generator (path empty + king/transit squares not attacked).
-        let homeRank = us == 0 ? 0 : 7
-        guard sq == homeRank * 8 + 4 else { return }
+        castlingMoves(kingSquare: sq, into: &moves)
+    }
+
+    /// Pseudo-legal castles for the king on `sq`, kingside first.
+    ///
+    /// One rule covers both variants (FIDE Chess960 rules, Appendix to the
+    /// Laws): the king ends on the g- or c-file and the rook beside it on the
+    /// f- or d-file; every square either piece crosses or lands on is empty
+    /// apart from those two pieces; and the king is not in check and crosses no
+    /// attacked square. A king or rook already on its destination is allowed.
+    /// Standard chess is the special case of a king on the e-file and rooks in
+    /// the corners, and is held to it: a standard position never castles from
+    /// anywhere else, whatever its rights say. Whether the king is attacked on
+    /// arrival, once the rook has moved, is `isLegal`'s check.
+    ///
+    /// A friendly ROOK must actually stand on the right's file: rights can be
+    /// stale (board-setup FENs, imported [FEN] PGNs).
+    private func castlingMoves(kingSquare sq: Int, into moves: inout [Move]) {
+        let us = side
         let them = us ^ 1
+        let homeRank = us == 0 ? 0 : 7
+        guard sq / 8 == homeRank else { return }
+        let kingFile = sq % 8
+        guard chess960 || kingFile == 4 else { return }
+        let color: PieceColor = us == 0 ? .white : .black
 
-        let kingside = us == 0 ? castling.whiteKingside : castling.blackKingside
-        let queenside = us == 0 ? castling.whiteQueenside : castling.blackQueenside
+        for kingside in [true, false] {
+            guard let rookFile = castling.rookFile(for: color, kingside: kingside),
+                  chess960 || rookFile == (kingside ? 7 : 0),
+                  kingside ? rookFile > kingFile : rookFile < kingFile else { continue }
+            let rookSq = homeRank * 8 + rookFile
+            guard pieces[us, 2] & bit(rookSq) != 0 else { continue }
+            let kingToFile = kingside ? 6 : 2
+            let rookToFile = kingside ? 5 : 3
 
-        // A friendly ROOK must actually sit on the corner square: rights can
-        // be stale (board-setup FENs, imported [FEN] PGNs), and generating a
-        // rookless castle made isLegal conjure a phantom rook for the check
-        // test and applyMoveUnchecked move whatever occupied the corner.
-        if kingside && pieces[us, 2] & bit(homeRank * 8 + 7) != 0 {
-            let fSq = homeRank * 8 + 5
-            let gSq = homeRank * 8 + 6
-            if allOcc & bit(fSq) == 0 && allOcc & bit(gSq) == 0
-                && !isAttackedIdx(sq, by: them)
-                && !isAttackedIdx(fSq, by: them)
-                && !isAttackedIdx(gSq, by: them) {
-                moves.append(Move(from: from, to: Square.fromIndex(gSq), piece: .king, isCastling: true))
+            let low = min(kingFile, kingToFile, rookFile, rookToFile)
+            let high = max(kingFile, kingToFile, rookFile, rookToFile)
+            var path: Bitboard = 0
+            for file in low...high { path |= bit(homeRank * 8 + file) }
+            path &= ~(bit(sq) | bit(rookSq))
+            guard allOcc & path == 0 else { continue }
+
+            var crossesAttack = false
+            for file in min(kingFile, kingToFile)...max(kingFile, kingToFile)
+            where isAttackedIdx(homeRank * 8 + file, by: them) {
+                crossesAttack = true
+                break
             }
-        }
+            guard !crossesAttack else { continue }
 
-        if queenside && pieces[us, 2] & bit(homeRank * 8 + 0) != 0 {
-            let dSq = homeRank * 8 + 3
-            let cSq = homeRank * 8 + 2
-            let bSq = homeRank * 8 + 1
-            if allOcc & bit(dSq) == 0 && allOcc & bit(cSq) == 0 && allOcc & bit(bSq) == 0
-                && !isAttackedIdx(sq, by: them)
-                && !isAttackedIdx(dSq, by: them)
-                && !isAttackedIdx(cSq, by: them) {
-                moves.append(Move(from: from, to: Square.fromIndex(cSq), piece: .king, isCastling: true))
-            }
+            moves.append(Move(from: Square.fromIndex(sq), to: Square.fromIndex(homeRank * 8 + kingToFile),
+                              piece: .king, isCastling: true,
+                              castlingRookSquare: chess960 ? Square.fromIndex(rookSq) : nil))
         }
     }
 

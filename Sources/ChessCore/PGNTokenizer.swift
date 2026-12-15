@@ -189,12 +189,50 @@ public enum PGNParser {
         maximumMoveTextBytes: Int
     ) -> PGNParseResult {
         precondition(maximumMoveTextBytes > 0)
+        // A BOM belongs to the document encoding, not the first tag or move.
+        let start = pgn.unicodeScalars.first == "\u{FEFF}"
+            ? pgn.unicodeScalars.index(after: pgn.startIndex) : pgn.startIndex
+        return PGNCharacters.read(pgn[start...]) {
+            parseCounted($0, maximumMoveTextBytes: maximumMoveTextBytes)
+        }
+    }
+
+    /// How a physical line reads once `CharacterSet.whitespaces` is trimmed
+    /// from both ends: empty, and whether it starts with `[` and ends with `]`.
+    /// `nil` when a non-ASCII character is at either trimmed end or touches a
+    /// bracket, which the `String` reader decides.
+    private static func lineShape(_ text: PGNCharacters, _ line: Range<Int>) -> (empty: Bool, trimmed: Range<Int>, bracketed: Bool)? {
+        let bytes = text.bytes
+        // The only ASCII members of `CharacterSet.whitespaces` are space and tab.
+        var lower = line.lowerBound
+        while lower < line.upperBound, bytes[lower] == 0x20 || bytes[lower] == 0x09 { lower += 1 }
+        guard lower < line.upperBound else { return (true, lower..<lower, false) }
+        var upper = line.upperBound
+        while bytes[upper - 1] == 0x20 || bytes[upper - 1] == 0x09 { upper -= 1 }
+        guard bytes[lower] < 0x80, bytes[upper - 1] < 0x80 else { return nil }
+        var opens = false, closes = false
+        if bytes[lower] == 0x5B /* [ */ {
+            if lower + 1 < upper, bytes[lower + 1] >= 0x80 { return nil }
+            opens = true
+        }
+        if bytes[upper - 1] == 0x5D /* ] */ {
+            if upper - 1 > lower, bytes[upper - 2] >= 0x80 { return nil }
+            closes = true
+        }
+        return (false, lower..<upper, opens && closes)
+    }
+
+    private static func parseCounted(
+        _ text: PGNCharacters,
+        maximumMoveTextBytes: Int
+    ) -> PGNParseResult {
         var games: [PGNGame] = []
         var oversizedRecordsSkipped = 0
         var firstRecordSkipped = false
         var current = PGNGame()
-        var moveTextLines: [String] = []
-        var moveTextByteCount = 0
+        // The move text read so far: its lines joined with "\n".
+        var moveTextBytes: [UInt8] = []
+        var moveTextLineCount = 0
 
         // Defensive upper bound on a single game's move-text accumulation.
         // No real PGN reaches anywhere near 8 MB of moves (a 1000-move game is
@@ -208,20 +246,45 @@ public enum PGNParser {
         var commentClosesOnLine = -1
         var mainLineTail = MainLineTailState()
 
-        // stdlib split (Substrings share the parent buffer) instead of
-        // Foundation `components(separatedBy: .newlines)` (a String copy per
-        // line + CharacterSet). Normalize physical newline dialects while
-        // retaining the boundaries required by semicolon comments.
-        // A BOM belongs to the document encoding, not the first tag or move.
-        let start = pgn.unicodeScalars.first == "\u{FEFF}"
-            ? pgn.unicodeScalars.index(after: pgn.startIndex) : pgn.startIndex
-        let lines = pgn[start...].split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline })
-        for (lineIndex, line) in lines.enumerated() {
-            let trimmed = line.trimmingCharacters(in: CharacterSet.whitespaces)
-            defer { previousLineWasBlank = trimmed.isEmpty }
+        // Split at newline characters, normalizing physical newline dialects
+        // while retaining the boundaries required by semicolon comments.
+        let lineRanges = text.lines()
+        // The same lines as text, for the rarely taken readers that look ahead.
+        let lines = lineRanges.map { text.substring($0) }
+
+        func finishGame() {
+            let scanned = scan(String(decoding: moveTextBytes, as: UTF8.self))
+            let tokens = scanned.tokens
+            current.moves = flatMoves(from: tokens)
+            current.moveTokens = tokens
+            current.result = scanned.result
+            current.hasInconsistentMoveNumbers = scanned.hasInconsistentMoveNumbers
+            current.variationWrittenOffsets = scanned.variationWrittenOffsets
+            current.diagnostics.append(contentsOf: scanned.diagnostics)
+            games.append(current)
+        }
+
+        for (lineIndex, range) in lineRanges.enumerated() {
+            let line = lines[lineIndex]
+            let shape = lineShape(text, range)
+            let trimmedIsEmpty: Bool
+            let isBracketed: Bool
+            // Built at most once, and only for the lines that read it.
+            lazy var trimmed: String = shape.map { text.string($0.trimmed) }
+                ?? line.trimmingCharacters(in: CharacterSet.whitespaces)
+            if let shape {
+                trimmedIsEmpty = shape.empty
+                isBracketed = shape.bracketed
+            } else {
+                let slow = trimmed
+                trimmedIsEmpty = slow.isEmpty
+                isBracketed = slow.hasPrefix("[") && slow.hasSuffix("]")
+            }
+            defer { previousLineWasBlank = trimmedIsEmpty }
+            let startsWithPercent = !range.isEmpty && text.character(at: range.lowerBound, end: range.upperBound).kind == 0x25
 
             // Escape lines are ignored only in column one and outside comments.
-            if !inBraceComment && line.hasPrefix("%") { continue }
+            if !inBraceComment && startsWithPercent { continue }
 
             // A stray `{` must not swallow every later game. A record opening
             // after a blank line ends the comment, unless the comment does go
@@ -236,41 +299,33 @@ public enum PGNParser {
                 }
             }
 
-            if !inBraceComment && trimmed.hasPrefix("[") && trimmed.hasSuffix("]")
-                && ((moveTextLines.isEmpty && !moveTextOverflow) || previousLineWasBlank
-                    || isRecordHeaderLine(trimmed) || mainLineTail.endsWithResult
+            if !inBraceComment && isBracketed
+                && ((moveTextLineCount == 0 && !moveTextOverflow) || previousLineWasBlank
+                    || isRecordHeaderLine(trimmed) || mainLineTail.endsWithResult(in: text)
                     || nextLineIsHeaderOrEOF(lines, after: lineIndex)
                     || nextLineRestartsAtMoveOne(lines, after: lineIndex)) {
-                if !moveTextLines.isEmpty || moveTextOverflow {
+                if moveTextLineCount > 0 || moveTextOverflow {
                     if !moveTextOverflow {
-                        let moveText = moveTextLines.joined(separator: "\n")
-                        let scanned = scan(moveText)
-                        let tokens = scanned.tokens
-                        current.moves = flatMoves(from: tokens)
-                        current.moveTokens = tokens
-                        current.result = scanned.result
-                        current.hasInconsistentMoveNumbers = scanned.hasInconsistentMoveNumbers
-                        current.variationWrittenOffsets = scanned.variationWrittenOffsets
-                        current.diagnostics.append(contentsOf: scanned.diagnostics)
-                        games.append(current)
+                        finishGame()
                     } else {
                         oversizedRecordsSkipped += 1
                         if games.isEmpty { firstRecordSkipped = true }
                     }
                     current = PGNGame()
-                    moveTextLines.removeAll(keepingCapacity: true)
-                    moveTextByteCount = 0
+                    moveTextBytes.removeAll(keepingCapacity: true)
+                    moveTextLineCount = 0
                     moveTextOverflow = false
                     mainLineTail = MainLineTailState()
                 }
-                let pairs = parseTags(trimmed)
+                let header = trimmed
+                let pairs = parseTags(header)
                 for (key, value) in pairs {
                     current.tags[key] = value
                 }
-                if pairs.isEmpty, current.tags["FEN"] == nil, let fen = unquotedFEN(trimmed) {
+                if pairs.isEmpty, current.tags["FEN"] == nil, let fen = unquotedFEN(header) {
                     current.tags["FEN"] = fen
                 }
-            } else if trimmed.isEmpty && moveTextLines.isEmpty {
+            } else if trimmedIsEmpty && moveTextLineCount == 0 {
                 continue
             } else {
                 // A non-empty, non-tag line ends the tag section even without
@@ -282,44 +337,36 @@ public enum PGNParser {
                 // manufacture a new record from a discarded game's comment.
                 // Semicolons end a physical line only outside brace comments;
                 // opening braces inside a brace comment do not nest.
-                if !inBraceComment && line.hasPrefix("%") {
+                if !inBraceComment && startsWithPercent {
                     // Escape line in column one outside a comment leaves comment state unchanged.
                 } else {
-                    inBraceComment = PGNLexical.advanceBraceComment(inBraceComment, across: line)
+                    inBraceComment = PGNLexical.advanceBraceComment(inBraceComment, across: text, range)
                 }
                 if moveTextOverflow { continue }
-                let separatorBytes = moveTextLines.isEmpty ? 0 : 1
-                let nextLineBytes = line.utf8.count
-                if moveTextByteCount + separatorBytes + nextLineBytes > maximumMoveTextBytes {
+                let separatorBytes = moveTextLineCount == 0 ? 0 : 1
+                let nextLineBytes = range.count
+                if moveTextBytes.count + separatorBytes + nextLineBytes > maximumMoveTextBytes {
                     moveTextOverflow = true
-                    moveTextLines.removeAll(keepingCapacity: false)
-                    moveTextByteCount = 0
+                    moveTextBytes.removeAll(keepingCapacity: false)
+                    moveTextLineCount = 0
                     mainLineTail = MainLineTailState()
                     continue
                 }
-                moveTextLines.append(String(line))
-                moveTextByteCount += separatorBytes + nextLineBytes
-                mainLineTail.advance(across: line)
+                if separatorBytes > 0 { moveTextBytes.append(0x0A) }
+                moveTextBytes.append(contentsOf: UnsafeBufferPointer(rebasing: text.bytes[range]))
+                moveTextLineCount += 1
+                mainLineTail.advance(text, across: range)
             }
         }
 
         if moveTextOverflow {
             oversizedRecordsSkipped += 1
             if games.isEmpty { firstRecordSkipped = true }
-        } else if !moveTextLines.isEmpty || !current.tags.isEmpty {
-            if moveTextLines.isEmpty && !current.tags.isEmpty {
+        } else if moveTextLineCount > 0 || !current.tags.isEmpty {
+            if moveTextLineCount == 0 && !current.tags.isEmpty {
                 current.diagnostics.append(.tagsOnlyRecord)
             }
-            let moveText = moveTextLines.joined(separator: "\n")
-            let scanned = scan(moveText)
-            let tokens = scanned.tokens
-            current.moves = flatMoves(from: tokens)
-            current.moveTokens = tokens
-            current.result = scanned.result
-            current.hasInconsistentMoveNumbers = scanned.hasInconsistentMoveNumbers
-            current.variationWrittenOffsets = scanned.variationWrittenOffsets
-            current.diagnostics.append(contentsOf: scanned.diagnostics)
-            games.append(current)
+            finishGame()
         }
 
         if oversizedRecordsSkipped > 0, !games.isEmpty {
@@ -333,14 +380,17 @@ public enum PGNParser {
     /// Incrementally tracks the last mainline token across appended movetext
     /// lines so bracketed non-header lines (`[Diagram]`, bare `[%clk ...]`)
     /// never trigger O(n^2) full-buffer rescans (`Fianchetto-gqsvt`).
+    ///
+    /// The last word is kept as a byte range of the text being parsed and
+    /// read only when a bracketed line asks whether it was a result.
     private struct MainLineTailState {
         var inBraceComment = false
         var variationDepth = 0
-        var lastMainLineWord: String?
+        var lastMainLineWord: Range<Int>?
 
-        var endsWithResult: Bool {
-            guard let word = lastMainLineWord else { return false }
-            var normalized = word
+        func endsWithResult(in text: PGNCharacters) -> Bool {
+            guard let range = lastMainLineWord else { return false }
+            var normalized = text.string(range)
             let trailingPunctuation = CharacterSet.punctuationCharacters.subtracting(CharacterSet(charactersIn: "-/*½"))
             while let last = normalized.unicodeScalars.last, trailingPunctuation.contains(last) {
                 normalized.removeLast()
@@ -348,54 +398,52 @@ public enum PGNParser {
             return PGNParser.isResult(normalized) || normalized == "½-½" || normalized == "1/2"
         }
 
-        mutating func advance(across line: Substring) {
-            if !inBraceComment && line.hasPrefix("%") { return }
-            var i = line.startIndex
-            while i < line.endIndex {
+        mutating func advance(_ text: PGNCharacters, across line: Range<Int>) {
+            let end = line.upperBound
+            var i = line.lowerBound
+            if !inBraceComment, i < end, text.character(at: i, end: end).kind == 0x25 /* % */ { return }
+            while i < end {
                 if inBraceComment {
-                    if let end = line[i...].firstIndex(of: "}") {
-                        inBraceComment = false
-                        i = line.index(after: end)
-                    } else {
-                        return
+                    while i < end {
+                        let (next, kind) = text.character(at: i, end: end)
+                        i = next
+                        if kind == 0x7D /* } */ { inBraceComment = false; break }
                     }
+                    if inBraceComment { return }
                     continue
                 }
-                let ch = line[i]
-                if ch == "(" {
+                let (next, kind) = text.character(at: i, end: end)
+                if kind == 0x28 /* ( */ {
                     variationDepth += 1
-                    i = line.index(after: i)
-                } else if ch == ")" {
+                    i = next
+                } else if kind == 0x29 /* ) */ {
                     variationDepth = max(0, variationDepth - 1)
-                    i = line.index(after: i)
-                } else if ch == "{" {
-                    let start = line.index(after: i)
-                    if let end = line[start...].firstIndex(of: "}") {
-                        i = line.index(after: end)
-                    } else {
-                        inBraceComment = true
-                        return
-                    }
-                } else if ch == ";" {
+                    i = next
+                } else if kind == 0x7B /* { */ {
+                    i = next
+                    inBraceComment = true
+                } else if kind == 0x3B /* ; */ {
                     return
-                } else if ch.isWhitespace {
-                    i = line.index(after: i)
+                } else if PGNCharacters.isWhitespace(kind) {
+                    i = next
                 } else {
                     let start = i
-                    while i < line.endIndex, !line[i].isWhitespace,
-                          line[i] != "(", line[i] != ")", line[i] != "{", line[i] != ";" {
-                        i = line.index(after: i)
+                    var isASCII = true
+                    while i < end {
+                        let (after, kind) = text.character(at: i, end: end)
+                        if PGNCharacters.isWhitespace(kind) || kind == 0x28 || kind == 0x29 || kind == 0x7B || kind == 0x3B { break }
+                        if after != i + 1 || text.bytes[i] >= 0x80 { isASCII = false }
+                        i = after
                     }
-                    let word = String(line[start..<i])
-                    if word.hasPrefix("$"), Int(word.dropFirst()) != nil {
+                    let word = isASCII ? MoveTextWord(text, start..<i) : MoveTextWord(text.string(start..<i))
+                    if word.nag != nil {
                         continue
-                    } else if PGNParser.isResult(word) {
-                        if variationDepth == 0 { lastMainLineWord = word }
-                    } else {
-                        let stripped = PGNParser.stripMoveNumberPrefix(word)
-                        if !stripped.isEmpty && variationDepth == 0 {
-                            lastMainLineWord = stripped
-                        }
+                    } else if word.isResult {
+                        if variationDepth == 0 { lastMainLineWord = start..<i }
+                    } else if variationDepth == 0 {
+                        // The stripped word is what follows the move number.
+                        let strippedStart = start + word.moveNumberPrefixByteCount
+                        if strippedStart < i { lastMainLineWord = strippedStart..<i }
                     }
                 }
             }
@@ -457,77 +505,7 @@ public enum PGNParser {
     }
 
     public static func tokenize(_ moveText: String) -> [PGNToken] {
-        asciiTokens(moveText) ?? scan(moveText).tokens
-    }
-
-    /// `scan(_:).tokens` for ASCII text with no carriage return, walking bytes.
-    ///
-    /// In such text every `Character` is one byte (a carriage return before a
-    /// line feed would form one `Character`), `isWhitespace` is exactly
-    /// U+0009...U+000D and U+0020, `isNewline` U+000A...U+000D, and
-    /// `isNumber` the ASCII digits, so the byte walk takes the same branches
-    /// as `scan` and yields the same tokens. The move-number bookkeeping
-    /// `scan` also does affects only its diagnostics, never its tokens.
-    /// Returns nil for any other text, which `scan` reads.
-    static func asciiTokens(_ moveText: String) -> [PGNToken]? {
-        var text = moveText
-        return text.withUTF8 { bytes -> [PGNToken]? in
-            for byte in bytes where byte >= 0x80 || byte == 0x0D { return nil }
-            func isNewline(_ b: UInt8) -> Bool { b >= 0x0A && b <= 0x0D }
-            func isWhitespace(_ b: UInt8) -> Bool { (b >= 0x09 && b <= 0x0D) || b == 0x20 }
-            func string(_ range: Range<Int>) -> String { String(decoding: bytes[range], as: UTF8.self) }
-            var tokens: [PGNToken] = []
-            var i = 0
-            let n = bytes.count
-            while i < n {
-                let b = bytes[i]
-                if b == 0x25 /* % */ && (i == 0 || isNewline(bytes[i - 1])) {
-                    while i < n && !isNewline(bytes[i]) { i += 1 }
-                } else if b == 0x28 /* ( */ {
-                    tokens.append(.variationStart); i += 1
-                } else if b == 0x29 /* ) */ {
-                    tokens.append(.variationEnd); i += 1
-                } else if b == 0x7B /* { */ {
-                    var end = i + 1
-                    while end < n && bytes[end] != 0x7D { end += 1 }
-                    if end < n {
-                        tokens.append(.comment(string(i + 1..<end)))
-                        i = end + 1
-                    } else {
-                        i = n
-                    }
-                } else if b == 0x3B /* ; */ {
-                    let start = i + 1
-                    i = start
-                    while i < n && !isNewline(bytes[i]) { i += 1 }
-                    tokens.append(.comment(string(start..<i)))
-                } else if isWhitespace(b) {
-                    i += 1
-                } else {
-                    let start = i
-                    while i < n, !isWhitespace(bytes[i]), bytes[i] != 0x28, bytes[i] != 0x29,
-                          bytes[i] != 0x7B, bytes[i] != 0x3B { i += 1 }
-                    let word = string(start..<i)
-                    if word.hasPrefix("$"), let nag = Int(word.dropFirst()) {
-                        tokens.append(.nag(nag))
-                    } else if isResult(word) {
-                        continue
-                    } else {
-                        let stripped = stripMoveNumberPrefix(word)
-                        if !stripped.isEmpty { tokens.append(.move(stripped)) }
-                    }
-                }
-            }
-            return tokens
-        }
-    }
-
-    /// Test-only audit of the byte scanner against `scan` (pgn-fast-scan):
-    /// whether `tokenize` would give `scan`'s tokens for `moveText`.
-    @_spi(FastScanAudit)
-    public static func fastScanAgrees(_ moveText: String) -> Bool {
-        guard let fast = asciiTokens(moveText) else { return true }
-        return String(reflecting: fast) == String(reflecting: scan(moveText).tokens)
+        scan(moveText).tokens
     }
 
     /// Tokenize move text, returning the diagnostics discovered while scanning it
@@ -543,12 +521,21 @@ public enum PGNParser {
 
     // Result markers must be read by the same lexer as moves: prose in either
     // comment syntax, or a result inside a variation, cannot end the mainline.
+    //
+    // Reads UTF-8 bytes through `PGNCharacters`, which yields exactly the
+    // `Character`s the text iterates as; a word that is all ASCII is read from
+    // its bytes, any other word by the `String` readers it always used.
     private static func scan(
         _ moveText: String
-    ) -> (tokens: [PGNToken], result: String?, diagnostics: [PGNDiagnostic], hasInconsistentMoveNumbers: Bool, variationWrittenOffsets: [Int: Int], lastMainLineWord: String?) {
+    ) -> (tokens: [PGNToken], result: String?, diagnostics: [PGNDiagnostic], hasInconsistentMoveNumbers: Bool, variationWrittenOffsets: [Int: Int]) {
+        PGNCharacters.read(moveText) { scan($0) }
+    }
+
+    private static func scan(
+        _ text: PGNCharacters
+    ) -> (tokens: [PGNToken], result: String?, diagnostics: [PGNDiagnostic], hasInconsistentMoveNumbers: Bool, variationWrittenOffsets: [Int: Int]) {
         var tokens: [PGNToken] = []
         var result: String?
-        var lastMainLineWord: String?
         var diagnostics: [PGNDiagnostic] = []
         var variationDepth = 0
         var previousWrittenPosition: Int?
@@ -562,7 +549,12 @@ public enum PGNParser {
             var pendingPosition: Int?
             var inconsistent = false
         }
-        let trackWrittenLines = moveText.contains("(")
+        let bytes = text.bytes
+        let n = bytes.count
+        // Whether a variation can open. Any non-ASCII byte may spell a
+        // character equal to "(", so it counts too; tracking with no variation
+        // to track changes nothing but the work done.
+        let trackWrittenLines = bytes.contains { $0 == 0x28 || $0 >= 0x80 }
         var writtenLines = [WrittenLine()]
         var offsets: [Int: Int] = [:]
         func recordOffset(_ line: WrittenLine) {
@@ -572,16 +564,34 @@ public enum PGNParser {
                 if overflow { hasInconsistentMoveNumbers = true } else { offsets[open] = offset }
             }
         }
-        var i = moveText.startIndex
+        // `"1. ... e5"` writes Black's marker as its own word: whether the
+        // next word after `from` starts with `...` or `…`.
+        func ellipsisFollows(_ from: Int) -> Bool {
+            let start = text.skipWhitespace(from: from, end: n)
+            guard start < n else { return false }
+            let (second, kind) = text.character(at: start, end: n)
+            if kind == PGNCharacters.ellipsis { return true }
+            guard kind == 0x2E, second < n else { return false }
+            let (third, kind2) = text.character(at: second, end: n)
+            guard kind2 == 0x2E, third < n else { return false }
+            return text.character(at: third, end: n).kind == 0x2E
+        }
+        // The previous character was a newline, or there was none.
+        var atLineStart = true
+        var i = 0
 
-        while i < moveText.endIndex {
-            let ch = moveText[i]
+        while i < n {
+            let (next, kind) = text.character(at: i, end: n)
 
-            if ch == "%" && (i == moveText.startIndex || moveText[moveText.index(before: i)].isNewline) {
-                while i < moveText.endIndex && !moveText[i].isNewline {
-                    i = moveText.index(after: i)
+            if kind == 0x25 /* % */ && atLineStart {
+                i = next
+                while i < n {
+                    let (after, kind) = text.character(at: i, end: n)
+                    if PGNCharacters.isNewline(kind) { break }
+                    i = after
                 }
-            } else if ch == "(" {
+                atLineStart = false
+            } else if kind == 0x28 /* ( */ {
                 if writtenLines.count <= maximumVariationDepth {
                     let parent = writtenLines[writtenLines.count - 1]
                     var lastPosition: Int?
@@ -593,48 +603,61 @@ public enum PGNParser {
                 }
                 tokens.append(.variationStart)
                 variationDepth += 1
-                i = moveText.index(after: i)
-            } else if ch == ")" {
+                i = next
+                atLineStart = false
+            } else if kind == 0x29 /* ) */ {
                 tokens.append(.variationEnd)
                 if variationDepth <= maximumVariationDepth && writtenLines.count > 1 {
                     recordOffset(writtenLines.removeLast())
                 }
                 variationDepth = max(0, variationDepth - 1)
-                i = moveText.index(after: i)
-            } else if ch == "{" {
-                let start = moveText.index(after: i)
-                if let end = moveText[start...].firstIndex(of: "}") {
-                    let comment = String(moveText[start..<end])
-                    tokens.append(.comment(comment))
-                    i = moveText.index(after: end)
+                i = next
+                atLineStart = false
+            } else if kind == 0x7B /* { */ {
+                let start = next
+                var end = start
+                var closed = false
+                while end < n {
+                    let (after, kind) = text.character(at: end, end: n)
+                    if kind == 0x7D /* } */ { closed = true; i = after; break }
+                    end = after
+                }
+                if closed {
+                    tokens.append(.comment(text.string(start..<end)))
                 } else {
                     diagnostics.append(.unterminatedBraceComment)
-                    i = moveText.endIndex
+                    i = n
                 }
-            } else if ch == ";" {
-                let start = moveText.index(after: i)
+                atLineStart = false
+            } else if kind == 0x3B /* ; */ {
+                let start = next
                 i = start
-                while i < moveText.endIndex && !moveText[i].isNewline {
-                    i = moveText.index(after: i)
+                while i < n {
+                    let (after, kind) = text.character(at: i, end: n)
+                    if PGNCharacters.isNewline(kind) { break }
+                    i = after
                 }
-                tokens.append(.comment(String(moveText[start..<i])))
-            } else if ch.isWhitespace {
-                i = moveText.index(after: i)
+                tokens.append(.comment(text.string(start..<i)))
+                atLineStart = false
+            } else if PGNCharacters.isWhitespace(kind) {
+                i = next
+                atLineStart = PGNCharacters.isNewline(kind)
             } else {
+                atLineStart = false
                 let start = i
-                while i < moveText.endIndex && !moveText[i].isWhitespace
-                    && moveText[i] != "(" && moveText[i] != ")" && moveText[i] != "{" && moveText[i] != ";" {
-                    i = moveText.index(after: i)
+                var isASCII = true
+                while i < n {
+                    let (after, kind) = text.character(at: i, end: n)
+                    if PGNCharacters.isWhitespace(kind) || kind == 0x28 || kind == 0x29 || kind == 0x7B || kind == 0x3B { break }
+                    if after != i + 1 || bytes[i] >= 0x80 { isASCII = false }
+                    i = after
                 }
-                let word = String(moveText[start..<i])
-                let writtenPosition = writtenMovePosition(word)
+                let word = isASCII ? MoveTextWord(text, start..<i) : MoveTextWord(text.string(start..<i))
+                let writtenPosition = word.writtenMovePosition
                 if variationDepth == 0, var position = writtenPosition {
                     if position == Int.max { hasInconsistentMoveNumbers = true }
                     // "1. ... e5" and "1 ... e5" write Black's marker as its own word.
-                    else if word.allSatisfy({ $0.isNumber || $0 == "." }) {
-                        let next = moveText[i...].drop(while: \.isWhitespace)
-                        if next.hasPrefix("...") || next.hasPrefix("…") { position += 1 }
-                    }
+                    else if word.isDigitsAndDots && ellipsisFollows(i) { position += 1 }
                     if let previous = previousWrittenPosition,
                        position - previous != interveningMoves {
                         hasInconsistentMoveNumbers = true
@@ -645,29 +668,23 @@ public enum PGNParser {
                 if trackWrittenLines, variationDepth <= maximumVariationDepth, var position = writtenPosition, position != Int.max {
                     // A foreign two-dot White variation head used to be read as White.
                     // Preserve that reading when its parent is at that White ply.
-                    let rest = word.drop(while: { $0.isASCII && $0.isNumber })
-                    let marks = rest.prefix(while: { $0 == "." || $0 == "…" })
                     let line = writtenLines[writtenLines.count - 1]
-                    if variationDepth > 0, line.moveCount == 0, marks == "..",
+                    if variationDepth > 0, line.moveCount == 0, word.hasTwoDotMarks,
                        line.parentPosition == position - 1 { position -= 1 }
-                    if word.allSatisfy({ $0.isNumber || $0 == "." }) {
-                        let next = moveText[i...].drop(while: \.isWhitespace)
-                        if next.hasPrefix("...") || next.hasPrefix("…") { position += 1 }
-                    }
+                    if word.isDigitsAndDots && ellipsisFollows(i) { position += 1 }
                     writtenLines[writtenLines.count - 1].pendingPosition = position
                 }
                 // Every `$n` that `Int` reads stays `.nag(n)`, in or out of the
                 // standard 0...255 range: tokens feed stored-row identity.
                 // A digit run too long for `Int` stays a word; the loader keeps
                 // the game and reports the word as a dropped token.
-                if word.hasPrefix("$"), let nagNumber = Int(word.dropFirst()) {
+                if let nagNumber = word.nag {
                     tokens.append(.nag(nagNumber))
-                } else if isResult(word) {
-                    if variationDepth == 0 { result = word; lastMainLineWord = word }
+                } else if word.isResult {
+                    if variationDepth == 0 { result = word.string }
                 } else {
-                    let stripped = stripMoveNumberPrefix(word)
+                    let stripped = word.strippingMoveNumberPrefix
                     if !stripped.isEmpty {
-                        if variationDepth == 0 { lastMainLineWord = stripped }
                         tokens.append(.move(stripped))
                         if trackWrittenLines && variationDepth <= maximumVariationDepth && !isReportNoise(stripped) {
                             let index = writtenLines.count - 1
@@ -687,7 +704,7 @@ public enum PGNParser {
         }
 
         for line in writtenLines.dropFirst() { recordOffset(line) }
-        return (tokens, result, diagnostics, hasInconsistentMoveNumbers, offsets, lastMainLineWord)
+        return (tokens, result, diagnostics, hasInconsistentMoveNumbers, offsets)
     }
 
     public static func flatMoves(from tokens: [PGNToken]) -> [String] {
@@ -713,8 +730,11 @@ public enum PGNParser {
     /// regenerate it. Identical result to `parseMove(_:in:)`, which delegates
     /// here with a freshly generated list.
     public static func parseMove(_ san: String, in position: Position, legalMoves: [Move]) -> Move? {
-        // Check and quality marks only ever trail a move.
-        var cleaned = san.trimmingCharacters(in: CharacterSet.whitespaces)
+        // Check and quality marks only ever trail a move. A word that starts
+        // and ends with an ASCII byte other than space or tab (the only ASCII
+        // members of `CharacterSet.whitespaces`) has nothing to trim.
+        var cleaned = san.utf8.first.map(Self.isUntrimmedASCII) == true && san.utf8.last.map(Self.isUntrimmedASCII) == true
+            ? san : san.trimmingCharacters(in: CharacterSet.whitespaces)
         while let last = cleaned.last, "+#!?".contains(last) {
             cleaned.removeLast()
         }
@@ -818,6 +838,9 @@ public enum PGNParser {
 
         let candidates = legalMoves.filter { move in
             guard move.piece == pieceType, move.to == target else { return false }
+            // A Chess960 castle is written O-O / O-O-O, never as a king move:
+            // "Kg1" from f1 is the king step, though the castle also lands on g1.
+            guard move.castlingRookSquare == nil else { return false }
             // A promotion piece is part of SAN, not an optional hint. An
             // omitted suffix must not silently select the queen from the
             // otherwise-identical legal promotion moves.
@@ -842,6 +865,11 @@ public enum PGNParser {
         return nil
     }
 
+    @inline(__always)
+    private static func isUntrimmedASCII(_ byte: UInt8) -> Bool {
+        byte < 0x80 && byte != 0x20 && byte != 0x09
+    }
+
     /// Parse a word from PGN movetext, accepting notation attached to the move that
     /// the lexer keeps in one word: `...e5`, `1\u{2026}e5`, `e4$1`, `Nf3+-`, `a8=q`, `a8/Q`.
     /// Also accepts `a8(Q)` when replay has reassembled its legacy tokens.
@@ -855,6 +883,9 @@ public enum PGNParser {
     /// The move inside a movetext word. Never changes a word `parseMove` reads:
     /// every rewrite needs a prefix or suffix that no readable SAN has.
     static func readableMoveWord(_ word: String, repairParenthesizedPromotions: Bool = true) -> (san: String, nag: Int?, altered: Bool) {
+        if let ascii = asciiReadableMoveWord(word, repairParenthesizedPromotions: repairParenthesizedPromotions) {
+            return ascii
+        }
         var san = Substring(word)
         let digits = san.prefix { $0.isASCII && $0.isNumber }
         if san.dropFirst(digits.count).first == "\u{2026}" { san = san.dropFirst(digits.count) }
@@ -901,6 +932,102 @@ public enum PGNParser {
         }
         result += marks
         return (result, nag, result != word)
+    }
+
+    /// The ASCII-only glyphs of ``attachedGlyphs``, in order: no other can
+    /// end an ASCII word.
+    private static let asciiAttachedGlyphs: [[UInt8]] = attachedGlyphs.filter(\.utf8.isASCIIBytes).map { Array($0.utf8) }
+
+    /// ``readableMoveWord(_:repairParenthesizedPromotions:)`` read from the
+    /// bytes of a word whose every character is one ASCII byte, or `nil` for
+    /// any other word. There a byte is a character, so each step below is the
+    /// `Character` step it replaces.
+    private static func asciiReadableMoveWord(_ word: String, repairParenthesizedPromotions: Bool) -> (san: String, nag: Int?, altered: Bool)? {
+        let read = word.utf8.withContiguousStorageIfAvailable { bytes -> (san: String, nag: Int?, altered: Bool)? in
+            // CR LF is one character of two bytes.
+            for byte in bytes where byte >= 0x80 || byte == 0x0D { return nil }
+            var lower = 0
+            var upper = bytes.count
+            // A word cannot hold "…", so only the leading dots go.
+            while lower < upper, bytes[lower] == 0x2E { lower += 1 }
+            var nag: Int?
+            var stripping = true
+            while stripping {
+                stripping = false
+                if let dollar = (lower..<upper).last(where: { bytes[$0] == 0x24 }), dollar > lower {
+                    let digits = UnsafeBufferPointer(rebasing: bytes[(dollar + 1)..<upper])
+                    if let value = Int(String(decoding: digits, as: UTF8.self)), value >= 0 {
+                        nag = nag ?? value
+                        upper = dollar
+                        stripping = true
+                    } else if !digits.isEmpty, digits.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) {
+                        // A NAG too large for `Int` is out of range: drop it and
+                        // keep the move.
+                        upper = dollar
+                        stripping = true
+                    }
+                }
+                if let glyph = asciiAttachedGlyphs.first(where: {
+                    upper - lower > $0.count && bytes[(upper - $0.count)..<upper].elementsEqual($0)
+                }) {
+                    upper -= glyph.count
+                    stripping = true
+                }
+            }
+            var result = Array(bytes[lower..<upper])
+            var markCount = 0
+            while markCount < result.count, Self.isQualityOrCheckMark(result[result.count - 1 - markCount]) { markCount += 1 }
+            let marks = result.suffix(markCount)
+            result.removeLast(markCount)
+            if repairParenthesizedPromotions, result.count >= 5, result[result.count - 1] == 0x29 /* ) */ {
+                let open = result[result.count - 3], piece = result[result.count - 2]
+                let stem = result.dropLast(3)
+                if open == 0x28 /* ( */, Self.isPromotionPieceByte(piece), Self.isPromotionStem(stem) {
+                    result = Array(stem) + [0x3D /* = */, Self.uppercased(piece)]
+                }
+            }
+            if result.count >= 4, Self.isPromotionPieceByte(result[result.count - 1]) {
+                let separator = result[result.count - 2]
+                let rank = result[result.count - 3]
+                if separator == 0x3D || separator == 0x2F, rank == 0x31 || rank == 0x38 {
+                    let piece = result[result.count - 1]
+                    result.removeLast(2)
+                    result += [0x3D, Self.uppercased(piece)]
+                }
+            }
+            result += marks
+            let altered = !result.elementsEqual(bytes)
+            return (altered ? String(decoding: result, as: UTF8.self) : word, nag, altered)
+        }
+        return read ?? nil
+    }
+
+    @inline(__always)
+    private static func isQualityOrCheckMark(_ byte: UInt8) -> Bool {
+        byte == 0x2B || byte == 0x23 || byte == 0x21 || byte == 0x3F // + # ! ?
+    }
+
+    /// One of `QRBNqrbn`.
+    @inline(__always)
+    private static func isPromotionPieceByte(_ byte: UInt8) -> Bool {
+        switch byte {
+        case 0x51, 0x52, 0x42, 0x4E, 0x71, 0x72, 0x62, 0x6E: true
+        default: false
+        }
+    }
+
+    @inline(__always)
+    private static func uppercased(_ byte: UInt8) -> UInt8 {
+        byte >= 0x61 && byte <= 0x7A ? byte - 0x20 : byte
+    }
+
+    /// ``isPromotionStem(_:)`` for ASCII bytes.
+    private static func isPromotionStem(_ word: ArraySlice<UInt8>) -> Bool {
+        let chars = Array(word)
+        func isFile(_ byte: UInt8) -> Bool { byte >= 0x61 && byte <= 0x68 }
+        guard let rank = chars.last, rank == 0x31 || rank == 0x38,
+              let file = chars.first, isFile(file) else { return false }
+        return chars.count == 2 || (chars.count == 4 && chars[1] == 0x78 && isFile(chars[2]))
     }
 
     private static func isPromotionStem(_ word: String) -> Bool {
@@ -959,7 +1086,7 @@ public enum PGNParser {
         cleanedSan.isEmpty || cleanedSan.allSatisfy { $0 == "." } || moveTextMarkup.contains(cleanedSan)
     }
 
-    private static let moveTextMarkup: Set<String> = [
+    static let moveTextMarkup: Set<String> = [
         "e.p.", "e.p", "ep", "\u{2026}",
         "+", "#", "=", "+=", "=+", "+/=", "=/+", "+/-", "-/+", "+-", "-+",
         "\u{221E}", "\u{00B1}", "\u{2213}", "\u{2A72}", "\u{2A71}", "\u{25A1}",
@@ -968,11 +1095,19 @@ public enum PGNParser {
 
     /// Resolve the starting position shared by snapshot and live-tree PGN
     /// materialization. `nil` means a non-empty FEN tag was invalid.
+    ///
+    /// A `[Variant]` tag naming Chess960 (``ChessVariant/init(pgnVariantTag:)``)
+    /// reads the FEN as X-FEN, or starts from the standard setup under Chess960
+    /// rules when there is no FEN. Any other tag, including variants this
+    /// package does not play, reads as standard chess, as it always has.
     static func startingPosition(for pgnGame: PGNGame) -> Position? {
+        let variant = ChessVariant(pgnVariantTag: pgnGame.tags["Variant"]) ?? .standard
         guard let fen = pgnGame.tags["FEN"], !fen.isEmpty else {
-            return Position.initial()
+            var initial = Position.initial()
+            initial.variant = variant
+            return initial
         }
-        return Position(fen: fen)
+        return Position(fen: fen, variant: variant)
     }
 
     /// Tokenize raw move text and parse its main line in one step.
@@ -1124,6 +1259,13 @@ public enum PGNParser {
     ///   remaining prose, and the clock reading in seconds — each `nil` when
     ///   the comment did not carry it.
     public static func parseEngineComment(_ text: String) -> (eval: String?, bestMove: String?, comment: String?, clockSeconds: TimeInterval?) {
+        // Printable-ASCII comments (nearly all of them) are read from their bytes.
+        if let bytes = plainCommentBytes(text) { return plainEngineComment(bytes) }
+        return textEngineComment(text)
+    }
+
+    /// ``parseEngineComment(_:)`` for comments the byte reader leaves to `String`.
+    static func textEngineComment(_ text: String) -> EngineComment {
         var remaining = text
         var clockSeconds: TimeInterval?
         var taggedEval: String?
@@ -1331,12 +1473,12 @@ public enum PGNParser {
         return (key, value)
     }
 
-    private static func isResult(_ token: String) -> Bool {
+    static func isResult(_ token: String) -> Bool {
         ["1-0", "0-1", "1/2-1/2", "*"].contains(token)
     }
 
     // Bare numbers and dotted prefixes are accepted by the existing lexer.
-    private static func writtenMovePosition(_ word: String) -> Int? {
+    static func writtenMovePosition(_ word: String) -> Int? {
         let digits = word.prefix { $0.isASCII && $0.isNumber }
         guard !digits.isEmpty else { return nil }
         let rest = word.dropFirst(digits.count)
@@ -1347,7 +1489,7 @@ public enum PGNParser {
         return 2 * (number - 1) + (marks.count >= 2 || marks.first == "…" ? 1 : 0)
     }
 
-    private static func stripMoveNumberPrefix(_ word: String) -> String {
+    static func stripMoveNumberPrefix(_ word: String) -> String {
         var idx = word.startIndex
         while idx < word.endIndex && word[idx].isNumber {
             idx = word.index(after: idx)

@@ -36,8 +36,10 @@ public enum UCIParser {
 
         // Equality is intentional: a promotion may not omit its fifth
         // character, and a non-promotion may not carry a spurious one.
+        // A Chess960 castle is written king-takes-own-rook (`e1h1`), so its
+        // coordinates name the rook's square, not the king's destination.
         return legalMoves.first {
-            $0.from == from && $0.to == to && $0.promotion == promotion
+            $0.from == from && ($0.castlingRookSquare ?? $0.to) == to && $0.promotion == promotion
         }
     }
 

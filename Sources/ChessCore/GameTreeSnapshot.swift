@@ -71,6 +71,13 @@ public struct GameTreeSnapshot: Codable, Equatable, Sendable {
 
     public let schemaVersion: Int
     public let startFEN: String
+    /// The rules `startFEN` and the moves are read under. STORED FORMAT:
+    /// standard snapshots write no `variant` key, so their bytes are what
+    /// they always were; a Chess960 snapshot writes `"variant":"chess960"`.
+    /// A reader from before Chess960 ignores the key and reads the game as
+    /// standard: it fails on the first castle (`e1h1` is not a standard
+    /// move) rather than mis-replaying it.
+    public let variant: ChessVariant
     /// `nil` and an explicitly empty tag collection remain distinguishable.
     public let loadedTags: [Tag]?
     public let nodes: [Node]
@@ -79,12 +86,14 @@ public struct GameTreeSnapshot: Codable, Equatable, Sendable {
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,
         startFEN: String,
+        variant: ChessVariant = .standard,
         loadedTags: [Tag]?,
         nodes: [Node],
         currentNodeIndex: Int?
     ) {
         self.schemaVersion = schemaVersion
         self.startFEN = startFEN
+        self.variant = variant
         self.loadedTags = loadedTags
         self.nodes = nodes
         self.currentNodeIndex = currentNodeIndex
@@ -93,6 +102,7 @@ public struct GameTreeSnapshot: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case schemaVersion
         case startFEN
+        case variant
         case loadedTags
         case nodes
         case currentNodeIndex
@@ -108,6 +118,7 @@ public struct GameTreeSnapshot: Codable, Equatable, Sendable {
             throw GameTreeSnapshotError.unsupportedSchemaVersion(schemaVersion)
         }
         startFEN = try values.decode(String.self, forKey: .startFEN)
+        variant = try values.decodeIfPresent(ChessVariant.self, forKey: .variant) ?? .standard
         currentNodeIndex = try values.decodeIfPresent(
             Int.self,
             forKey: .currentNodeIndex
@@ -183,6 +194,9 @@ public struct GameTreeSnapshot: Codable, Equatable, Sendable {
         var values = encoder.container(keyedBy: CodingKeys.self)
         try values.encode(schemaVersion, forKey: .schemaVersion)
         try values.encode(startFEN, forKey: .startFEN)
+        if variant != .standard {
+            try values.encode(variant, forKey: .variant)
+        }
         if schemaVersion == 1,
            let legacyTags = try materializeLoadedTags() {
             try values.encode(
@@ -285,6 +299,7 @@ public struct GameTreeSnapshot: Codable, Equatable, Sendable {
 
         self.init(
             startFEN: game.startPosition.fen,
+            variant: game.variant,
             loadedTags: capturedTags,
             nodes: records,
             currentNodeIndex: capturedCurrentIndex
@@ -314,7 +329,7 @@ public struct GameTreeSnapshot: Codable, Equatable, Sendable {
                 maximumNodes: maximumNodes
             )
         }
-        guard let start = Position(fen: startFEN) else {
+        guard let start = Position(fen: startFEN, variant: variant) else {
             throw GameTreeSnapshotError.invalidStartFEN
         }
         if let currentNodeIndex,

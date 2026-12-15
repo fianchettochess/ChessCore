@@ -125,7 +125,7 @@ public struct PGNTree: Sendable {
                 clockSecondsBitPattern: node.clockSeconds?.bitPattern))
             pending.append(contentsOf: node.children.reversed().map { (node: $0, parent: Optional(index)) })
         }
-        return GameTreeSnapshot(startFEN: startPosition.fen, loadedTags: nil, nodes: records, currentNodeIndex: currentIndex)
+        return GameTreeSnapshot(startFEN: startPosition.fen, variant: startPosition.variant, loadedTags: nil, nodes: records, currentNodeIndex: currentIndex)
     }
 }
 

@@ -17,6 +17,30 @@ Target version: 0.18.0 (removals are breaking under `0.x`).
 
 ### Added
 
+- Chess960 (Fischer Random / Freestyle). `ChessVariant` (`.standard`,
+  `.chess960`) on `Position.variant` and `Game.variant`; standard is the default
+  and standard games are unchanged byte for byte (FEN, UCI, SAN, PGN, snapshots).
+  `CastlingRights` stores each right as its rook's file (`…RookFile`; the four
+  `Bool`s remain as views). Castling follows the 960 rules (king to g/c, rook to
+  f/d, path empty but for the two pieces, king never crosses an attacked square,
+  king or rook may already stand on its destination). A 960 castle keeps `to` as
+  the king's destination, names its rook in `Move.castlingRookSquare`, and writes
+  UCI king-takes-rook (`e1h1`); SAN stays `O-O` / `O-O-O`.
+  `Position(fen:variant: .chess960)` reads X-FEN and Shredder-FEN;
+  `Position(fen:)` stays standard-only and still rejects castling file letters,
+  so 960 is never inferred from a FEN. `strictFENIssue(_:variant:)` and
+  `init(strictFEN:variant:)` admit a 960 FEN when the caller passes `.chess960`
+  (default `.standard`). `fen` writes X-FEN for 960 and `shredderFEN` the Shredder
+  form. `Position.chess960(startPosition:)` builds SP 0…959. PGN reads
+  `[Variant "Chess960" | "Fischerandom" | "Chess960 Fischer Random" | "Freestyle"]` (`ChessVariant(pgnVariantTag:)`,
+  `nil` for unsupported variants) and new 960 games export `[Variant "Chess960"]`.
+  `ChessVariant.classify(pgnVariantTag:)` returns a `TagClassification`
+  (`.supported(ChessVariant)` / `.unsupported(name:)`) and is the one list of
+  variant names for PGN tags, Lichess `variant` and Chess.com `rules`; a missing,
+  empty, whitespace-only or `?` tag is standard; case, spaces, hyphens and
+  underscores are ignored, and a tag of punctuation alone is unsupported.
+  `GameTreeSnapshot.variant` adds a `"variant"` key only for 960 snapshots;
+  `CastlingRights` `Codable` adds a rook-file key only off the corners.
 - `PGNParser.load(_:options:)`: one pass over a game's tokens builds the move
   tree (`PGNTree`, a flat `Sendable` value), the loss report (`PGNLoadReport`)
   and, on request, the main-line snapshot (`ParsedMainLine`). `PGNTree` projects
@@ -30,6 +54,10 @@ Target version: 0.18.0 (removals are breaking under `0.x`).
 
 ### Changed
 
+- `PGNParser.parseEngineComment(_:)` and the replay's loss accounting read a
+  printable-ASCII comment (`[%clk]`, `[%eval]`, `; best`, prose) from its bytes
+  instead of regular expressions, with the same results; replay of
+  clock-annotated games is about 3.5x faster. Other comments read as before.
 - `Game.reconcilePath(from:toPlacementOf:maxPly:)` now keys positions by a
   compact placement key and prunes positions too far from the target to reach
   it in time; results are unchanged (shortest path, first in move-generation
@@ -42,6 +70,14 @@ Target version: 0.18.0 (removals are breaking under `0.x`).
 - `PGNLenientLoadReport`'s fact properties are now computed from `report`
   (read-only, as before); its internal memberwise initializer is gone.
 - `PGNImputedMove` is `Sendable`.
+- PGN reading works on UTF-8 bytes: `parse` / `parseCounted` (line split,
+  trimming, brace and tail tracking), `tokenize` and its scan, and the
+  move-word readers read a character that is one ASCII byte from that byte, and
+  every other character (non-ASCII, CR LF, a combining mark after a delimiter,
+  U+037E which equals `;`) through `String` as before, so games, tags, tokens
+  and reports are unchanged. In a release build the golden corpus parses about
+  3.5x and replays about 1.7x faster. `tokenize` now uses that one scanner for
+  all text.
 - `Package.swift` no longer declares `swift-docc-plugin`, so resolving
   ChessCore no longer fetches its dependency chain. Build the API docs with the
   steps in `docs-site/docs/installation.md`.
@@ -58,6 +94,8 @@ Target version: 0.18.0 (removals are breaking under `0.x`).
 
 - `Position.stockfishSafeFEN` (deprecated alias): use `consistentFEN`.
 - `tokenizeWithDiagnostics`: use `tokenizeWithVariationDiagnostics`.
+- `PGNParser.fastScanAgrees` (SPI `FastScanAudit`): `tokenize` has one byte
+  scanner, so there is no second scanner to audit.
 
 ## [0.17.5] — 2026-12-02
 

@@ -42,6 +42,14 @@ case .structure(let issue)?: print(issue)        // e.g. .duplicateKing(.white)
 let admitted = Position(strictFEN: pasted)       // nil unless it passes
 ```
 
+Both read standard chess unless told otherwise. A Chess960 position is only
+ever read when the caller chooses it: pass `variant: .chess960` to
+``Position/init(fen:variant:)``, ``Position/strictFENIssue(_:variant:)`` or
+``Position/init(strictFEN:variant:)``. Under that variant the castling field
+may be X-FEN (`KQkq` naming the outermost rooks, a file letter for an inner
+rook) or Shredder-FEN (`HAha`). Without it, a castling field with file letters
+is unreadable, so a standard paste or import never turns into Chess960.
+
 ``Position/structuralIssues`` lists every ``Position/StructuralIssue`` in a
 position, so a caller can choose which to enforce. Never use these checks on
 stored data: restore, sync and re-import use ``Position/init(fen:)``.

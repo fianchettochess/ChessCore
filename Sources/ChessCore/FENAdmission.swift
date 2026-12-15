@@ -8,7 +8,7 @@ import Foundation
 // board. So the reader stays permissive, and this file states the stricter
 // rule separately, for the routes where a NEW position enters from outside
 // the library: board setup, a pasted FEN, and a new PGN import (paste, file or
-// provider). Those routes call `strictFENIssue(_:)`, `init?(strictFEN:)` or
+// provider). Those routes call `strictFENIssue(_:variant:)`, `init?(strictFEN:variant:)` or
 // `structuralIssues`. Nothing that reads stored data does: backup restore,
 // sync, snapshot restore and re-reading or re-importing a stored row all use
 // the lenient reader.
@@ -52,7 +52,8 @@ extension Position {
         /// A castling right the placement cannot support: the king is not on
         /// its start square, or the named rook is not on its start square.
         /// Carries the rook's start square, which names the right (h1 is
-        /// White kingside, a1 White queenside, h8 and a8 Black's). The reader
+        /// White kingside, a1 White queenside, h8 and a8 Black's; in Chess960
+        /// the square of the rook the right names). The reader
         /// keeps such a right; ``Position/consistentFEN`` drops it.
         case unsupportedCastlingRight(Square)
         /// An en-passant target that is not on the side-to-move's sixth rank,
@@ -96,13 +97,10 @@ extension Position {
             if square.rank == 0 || square.rank == 7 { issues.append(.pawnOnBackRank(square)) }
         }
         let supported = sanitizedCastlingRights
-        for (claimed, kept, rook) in [
-            (castlingRights.whiteKingside, supported.whiteKingside, Square(file: 7, rank: 0)),
-            (castlingRights.whiteQueenside, supported.whiteQueenside, Square(file: 0, rank: 0)),
-            (castlingRights.blackKingside, supported.blackKingside, Square(file: 7, rank: 7)),
-            (castlingRights.blackQueenside, supported.blackQueenside, Square(file: 0, rank: 7)),
-        ] where claimed && !kept {
-            issues.append(.unsupportedCastlingRight(rook))
+        for (color, kingside) in [(PieceColor.white, true), (.white, false), (.black, true), (.black, false)] {
+            guard let file = castlingRights.rookFile(for: color, kingside: kingside),
+                  supported.rookFile(for: color, kingside: kingside) == nil else { continue }
+            issues.append(.unsupportedCastlingRight(Square(file: file, rank: color == .white ? 0 : 7)))
         }
         if let target = enPassantTarget {
             if !Position.isValidEnPassantTarget(target, in: self) {
@@ -136,9 +134,16 @@ extension Position {
     ///
     /// Whitespace around and between fields is accepted, as the reader
     /// accepts it: a pasted FEN with a trailing space is still a good FEN.
-    public static func strictFENIssue(_ fen: String) -> FENAdmissionIssue? {
+    ///
+    /// `fen` is read under `variant`, as ``init(fen:variant:)`` reads it. With
+    /// the default ``ChessVariant/standard`` a castling field naming rook
+    /// files is ``FENAdmissionIssue/unreadable`` and `KQkq` needs the king on
+    /// e1/e8; with ``ChessVariant/chess960`` an X-FEN or Shredder-FEN is read
+    /// and a right needs only its king on the back rank with the named rook on
+    /// that side.
+    public static func strictFENIssue(_ fen: String, variant: ChessVariant = .standard) -> FENAdmissionIssue? {
         let fields = fen.split(whereSeparator: \.isWhitespace)
-        guard let position = Position(fen: fen), let placement = fields.first else { return .unreadable }
+        guard let position = Position(fen: fen, variant: variant), let placement = fields.first else { return .unreadable }
         if placement.split(separator: "/", omittingEmptySubsequences: false)
             .contains(where: \.isEmpty) {
             return .emptyRankSegment
@@ -153,10 +158,12 @@ extension Position {
         return nil
     }
 
-    /// Reads `fen` only when it passes ``strictFENIssue(_:)``. Use it where a
-    /// new position is admitted; use ``init(fen:)`` to restore stored data.
-    public init?(strictFEN fen: String) {
-        guard Position.strictFENIssue(fen) == nil, let position = Position(fen: fen) else { return nil }
+    /// Reads `fen` under `variant` only when it passes
+    /// ``strictFENIssue(_:variant:)``. Use it where a new position is
+    /// admitted; use ``init(fen:variant:)`` to restore stored data.
+    public init?(strictFEN fen: String, variant: ChessVariant = .standard) {
+        guard Position.strictFENIssue(fen, variant: variant) == nil,
+              let position = Position(fen: fen, variant: variant) else { return nil }
         self = position
     }
 }
