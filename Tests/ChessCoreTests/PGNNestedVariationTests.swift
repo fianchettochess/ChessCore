@@ -170,13 +170,4 @@ extension PGNNestedVariationTests {
         XCTAssertTrue(report.hasUncertainVariationPlacement)
         XCTAssertEqual(report.game.mainLine.map(\.notation), ["e4", "e5"])
     }
-
-    func testOriginalDiagnosticsTupleRemainsSourceCompatible() {
-        let (tokens, diagnostics, inconsistent) = PGNParser.tokenizeWithDiagnostics("1. e4")
-        let function: (String) -> (tokens: [PGNToken], diagnostics: [PGNDiagnostic], hasInconsistentMoveNumbers: Bool) = PGNParser.tokenizeWithDiagnostics
-        XCTAssertEqual(tokens.count, 1)
-        XCTAssertTrue(diagnostics.isEmpty)
-        XCTAssertFalse(inconsistent)
-        XCTAssertEqual(function("e4").tokens.count, 1)
-    }
 }

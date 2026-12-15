@@ -271,7 +271,7 @@ faithful re-export.
 
 ### Nested variation placement and stored text
 
-When constructing a `PGNGame` from `tokenizeWithDiagnostics`, also copy
+When constructing a `PGNGame` from `tokenizeWithVariationDiagnostics`, also copy
 `variationWrittenOffsets` from the result. Move numbers can distinguish standard
 nested variation placement from the order written by ChessCore 0.11.4. The
 lenient report exposes the selected `variationOrder` for other token walkers and

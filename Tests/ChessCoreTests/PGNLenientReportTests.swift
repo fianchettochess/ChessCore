@@ -70,7 +70,7 @@ final class PGNLenientReportTests: XCTestCase {
         for (text, expected) in cases {
             let parsed = try XCTUnwrap(PGNParser.parse(text).first)
             XCTAssertTrue(parsed.diagnostics.isEmpty, text)
-            let scanned = PGNParser.tokenizeWithDiagnostics(text)
+            let scanned = PGNParser.tokenizeWithVariationDiagnostics(text)
             XCTAssertEqual(scanned.hasInconsistentMoveNumbers, !expected, text)
             XCTAssertEqual(parsed.hasInconsistentMoveNumbers, !expected, text)
             let report = try XCTUnwrap(PGNParser.loadGameWithReport(from: parsed))
@@ -171,7 +171,7 @@ final class PGNLenientReportTests: XCTestCase {
 
     func testStoredMoveTextCarriesUnterminatedCommentDiagnostic() throws {
         let text = "1. e4 e5 {unterminated 2. Nf3 Nc6"
-        let scanned = PGNParser.tokenizeWithDiagnostics(text)
+        let scanned = PGNParser.tokenizeWithVariationDiagnostics(text)
         var game = PGNGame()
         game.moveTokens = scanned.tokens
         game.moves = PGNParser.flatMoves(from: scanned.tokens)

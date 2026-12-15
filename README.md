@@ -123,7 +123,8 @@ never moved or re-cut.
 ## Documentation
 
 - API reference (DocC): `Sources/ChessCore/ChessCore.docc`. Generate it with
-  `swift package generate-documentation --target ChessCore`.
+  the steps in `docs-site/docs/installation.md` (the docs plugin is added
+  temporarily, not declared in `Package.swift`).
 - Guide (Material for MkDocs): `docs-site/`.
 
 ## Contributing and security
