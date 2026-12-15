@@ -13,7 +13,9 @@ Published tags are never moved or re-cut.
 
 ## [Unreleased]
 
-Target version: 0.18.0 (removals are breaking under `0.x`).
+## [0.18.0] — 2026-12-15
+
+Breaking under `0.x`: removals and deprecations are listed below.
 
 ### Added
 
