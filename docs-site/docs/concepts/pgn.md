@@ -58,7 +58,8 @@ To follow a game move by move with full positions, replay it into a
 array of `MainLineMoveSnapshot`:
 
 ```swift
-let line: ParsedMainLine = PGNParser.parseMainLineSnapshot(from: game)
+let loaded = PGNParser.load(game, options: PGNLoadOptions(buildsTree: false, mainLinePliesLimit: .max))
+let line: ParsedMainLine = loaded.mainLine!   // set whenever mainLinePliesLimit is
 
 for snap in line.moves {
     print(snap.notation,
@@ -100,7 +101,9 @@ can run on a detached task:
 
 ```swift
 let snapshot = await Task.detached(priority: .userInitiated) {
-    PGNParser.mainLineSnapshot(fromMoveText: rawMoveText)
+    var game = PGNGame()
+    game.moveTokens = PGNParser.tokenize(rawMoveText)
+    return PGNParser.load(game, options: PGNLoadOptions(buildsTree: false, mainLinePliesLimit: .max)).mainLine!
 }.value
 ```
 
@@ -129,27 +132,51 @@ let movetext = PGNExporter.tokenText(from: game)
 ## PGN text → live Game → PGN text
 
 The snapshot path above produces an immutable `ParsedMainLine`. For a **live,
-mutable game tree** use `PGNParser.loadGame` and `PGNExporter.export` — the
-round-trip that bridges PGN text to a `Game` instance and back.
+mutable game tree** use `PGNParser.load(_:options:)` and `PGNExporter.export`
+— the round-trip that bridges PGN text to a `Game` instance and back. One load
+reads the move tree (a `Sendable` `PGNTree`), the `PGNLoadReport` of what
+rewriting the stored text would lose, and, when `mainLinePliesLimit` is set,
+the main-line snapshot, in a single pass over the tokens.
 
 ```swift
-// Parse PGN text directly into a live Game (first game in the string):
-if let game = PGNParser.loadGame(from: pgnString) {
-    // game is a fully-hydrated Game with a MoveNode tree,
-    // ready for navigation, annotation, and analysis.
-    game.undoMove()
-    game.setAnnotation(.brilliant, on: game.currentNode!)
-}
-
-// If you already have a PGNGame from PGNParser.parse(_:):
-if let game = PGNParser.loadGame(from: pgnGame) {
-    // SetUp/FEN tags are honored: non-standard start positions work.
+let parsed = PGNParser.parseCounted(pgnString)
+// A record over 8 MiB is skipped; don't mistake the next game for the first.
+if !parsed.firstRecordSkipped, let pgnGame = parsed.games.first {
+    let result = PGNParser.load(pgnGame)
+    if let tree = result.tree {
+        // A fully-hydrated Game with a MoveNode tree, positioned at the end
+        // of the main line, ready for navigation, annotation, and analysis.
+        // SetUp/FEN tags are honored: non-standard start positions work.
+        let game = tree.makeGame()
+        game.undoMove()
+        game.setAnnotation(.brilliant, on: game.currentNode!)
+    } else if let error = result.treeError {
+        // .invalidFEN, .moveTreeNodeLimitExceeded, or (when rejecting)
+        // .unparseableMainlineMove.
+        print("Could not load: \(error)")
+    }
 }
 ```
 
-`loadGame(from:)` returns `nil` only when the PGN is syntactically invalid or a
-`SetUp`/`FEN` tag contains a malformed FEN string. A valid-but-empty game (no
-moves) returns an empty `Game`.
+`tree` is `nil` exactly when `treeError` says why: a malformed `SetUp`/`FEN`
+tag, the whole-tree node budget (`PGNLoadOptions.maximumTreeNodes`, variations
+included), or — with `rejectsUnparseableMainLine` — a main-line move that
+cannot be played. A valid-but-empty game (no moves) loads as an empty tree.
+
+The load is lenient by default, so stored games stay openable: an unplayable
+main-line token is passed over and listed in `report.droppedMoveTokens`.
+Before replacing stored text with an export of the tree, check
+`report.canReplaceStoredText`; keep the original text whenever it is `false`.
+`imputesUnreadableMainLineMoves` opts in to conservative main-line repair for
+display; every substitution is listed in `report.imputedMoves`, and such a
+tree is never safe to store.
+
+Migrating from 0.17: `loadGame(from:)` (both overloads),
+`loadGameWithReport(from:)`, `loadGameWithImputation(from:)`,
+`loadGame(from:maximumTreeNodes:)`, `parseMainLineSnapshot(from:pliesLimit:)`
+and `mainLineSnapshot(fromMoveText:pliesLimit:)` are deprecated shims over
+`load(_:options:)` and return exactly what they did before. `loadGame(from:)`
+is `load(_:options:)` with `reportsLoss: false`, then `tree?.makeGame()`.
 
 ### Export a live Game to PGN
 
@@ -170,7 +197,7 @@ let text = PGNExporter.moveText(for: game.rootChildren)
 
 `PGNExporter.export` writes variations with `( … )` brackets, annotation
 suffixes, and inline comments that include engine eval, best-move, clock time,
-and user comments — the same comment format that `loadGame` reads back.
+and user comments — the same comment format that `load(_:options:)` reads back.
 
 ## The tag codec
 

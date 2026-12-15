@@ -7,7 +7,7 @@ import Foundation
 // `MoveNode` tree.
 
 /// A move inferred in place of an unreadable main-line token.
-public struct PGNImputedMove {
+public struct PGNImputedMove: Sendable {
     public let originalToken: String
     public let notation: String
     public let plyIndex: Int
@@ -21,66 +21,57 @@ public enum PGNVariationOrder: Sendable {
 
 /// Information a storage caller needs before replacing the original movetext.
 /// Callers building `PGNGame` by hand must carry diagnostics and written offsets.
+///
+/// A projection of ``PGNParser/load(_:options:)``: ``report`` holds the facts,
+/// keyed by node index; the properties below read them for ``game``.
 public struct PGNLenientLoadReport {
     public let game: Game
-    /// Input diagnostics, preserved without adding non-fatal load notices.
-    public let diagnostics: [PGNDiagnostic]
-    /// Non-fatal observations from the input and replay of all branches.
-    public let notices: [PGNLoadNotice]
+    /// The facts of this load, with node indexes into its ``PGNTree``.
+    public let report: PGNLoadReport
     /// First recognized annotation written for each annotated node, in token order.
     /// The tree's annotation retains its existing last-wins behavior.
     public let firstAnnotationsByNodeID: [UUID: MoveAnnotation]
-    public let imputedMoves: [PGNImputedMove]
-    public let droppedMoveTokens: [String]
+
+    init(tree: PGNTree, report: PGNLoadReport) {
+        let (game, nodes) = tree.makeGameAndNodes()
+        self.game = game
+        self.report = report
+        var firsts: [UUID: MoveAnnotation] = [:]
+        for (index, annotation) in report.firstAnnotationsByNodeIndex { firsts[nodes[index].id] = annotation }
+        firstAnnotationsByNodeID = firsts
+    }
+
+    /// Input diagnostics, preserved without adding non-fatal load notices.
+    public var diagnostics: [PGNDiagnostic] { report.diagnostics }
+    /// Non-fatal observations from the input and replay of all branches.
+    public var notices: [PGNLoadNotice] { report.notices }
+    public var imputedMoves: [PGNImputedMove] { report.imputedMoves }
+    public var droppedMoveTokens: [String] { report.droppedMoveTokens }
     /// Text that the tree cannot safely carry through a rewrite.
-    public let uncarriedText: [String]
+    public var uncarriedText: [String] { report.uncarriedText }
     /// Subset of uncarriedText before the first non-comment token, in token order and raw token text.
-    public let leadingComments: [String]
+    public var leadingComments: [String] { report.leadingComments }
     /// Prose at variation heads attached to their branch point.
-    public let headCommentsMovedToBranchPoint: Int
-    public let hasUnterminatedBraceComment: Bool
+    public var headCommentsMovedToBranchPoint: Int { report.headCommentsMovedToBranchPoint }
+    public var hasUnterminatedBraceComment: Bool { report.hasUnterminatedBraceComment }
     /// Whether the loaded main line differs from a replay of depth-zero tokens.
-    public let mainLineDiffersFromSnapshot: Bool
-    public let exceedsExportVariationDepth: Bool
-    public let hasUnrecognizedSetupTag: Bool
-    public let hasInconsistentMoveNumbers: Bool
+    public var mainLineDiffersFromSnapshot: Bool { report.mainLineDiffersFromSnapshot }
+    public var exceedsExportVariationDepth: Bool { report.exceedsExportVariationDepth }
+    public var hasUnrecognizedSetupTag: Bool { report.hasUnrecognizedSetupTag }
+    public var hasInconsistentMoveNumbers: Bool { report.hasInconsistentMoveNumbers }
     /// Order used by the tree builder. Depth-one variations always use standard placement.
-    public let variationOrder: PGNVariationOrder
+    public var variationOrder: PGNVariationOrder { report.variationOrder }
     /// Placement cannot safely be inferred, contradicts written numbers, or was not checked.
-    public let hasUncertainVariationPlacement: Bool
+    public var hasUncertainVariationPlacement: Bool { report.hasUncertainVariationPlacement }
     /// Records omitted from the input that produced this surviving game.
-    public let oversizedRecordsSkipped: Int
+    public var oversizedRecordsSkipped: Int { report.oversizedRecordsSkipped }
 
     /// Whether rewriting loses no text that lacks a tree home.
-    /// An annotation pass may still replace authored best moves, evals, or glyphs.
-    /// Tags with names on one line and no double quote are preserved by the exporter.
-    /// For a stored movetext row, use `tokenizeWithVariationDiagnostics`, not `parse(text).first`:
-    /// parsing may split at a bracket-only line or skip an oversized record.
-    public var canReplaceStoredText: Bool {
-        uncarriedText.isEmpty && droppedMoveTokens.isEmpty && !hasUnterminatedBraceComment && !mainLineDiffersFromSnapshot
-            && !exceedsExportVariationDepth && !hasUnrecognizedSetupTag && !hasInconsistentMoveNumbers && !hasUncertainVariationPlacement && imputedMoves.isEmpty && oversizedRecordsSkipped == 0
-    }
+    /// See ``PGNLoadReport/canReplaceStoredText``.
+    public var canReplaceStoredText: Bool { report.canReplaceStoredText }
 
     /// Whether rewriting is safe if the caller preserves the leading comments from the stored row.
-    public var canReplaceStoredTextKeepingLeadingComments: Bool {
-        uncarriedText.count == leadingComments.count && droppedMoveTokens.isEmpty && !hasUnterminatedBraceComment && !mainLineDiffersFromSnapshot
-            && !exceedsExportVariationDepth && !hasUnrecognizedSetupTag && !hasInconsistentMoveNumbers && !hasUncertainVariationPlacement && imputedMoves.isEmpty && oversizedRecordsSkipped == 0
-    }
-}
-
-private final class PGNLoadAccounting {
-    var notices: [PGNLoadNotice] = []
-    var firstAnnotationsByNodeID: [UUID: MoveAnnotation] = [:]
-    func record(_ annotation: MoveAnnotation?, for node: MoveNode) {
-        guard let annotation else { return }
-        if firstAnnotationsByNodeID[node.id] == nil { firstAnnotationsByNodeID[node.id] = annotation }
-    }
-    var dropped: [String] = []
-    var uncarried: [String] = []
-    var leading: [String] = []
-    var headComments = 0
-    var order: PGNVariationOrder = .standard
-    var uncertain = false
+    public var canReplaceStoredTextKeepingLeadingComments: Bool { report.canReplaceStoredTextKeepingLeadingComments }
 }
 
 extension PGNParser {
@@ -104,10 +95,13 @@ extension PGNParser {
     public static let maximumMoveTreeNodes = 65_536
     static let maximumVariationDepth = 1_024
 
+    /// Deprecated shim: the first record of `parseCounted(pgn)`, unless an
+    /// oversized record was skipped before it, loaded leniently.
+    @available(*, deprecated, message: "Use parseCounted(_:) and load(_:options:), then PGNTree.makeGame()")
     public static func loadGame(from pgn: String) -> Game? {
         let parsed = parseCounted(pgn)
         guard !parsed.firstRecordSkipped, let pgnGame = parsed.games.first else { return nil }
-        return loadGame(from: pgnGame)
+        return load(pgnGame, options: PGNLoadOptions(reportsLoss: false)).tree?.makeGame()
     }
 
     /// Lenient materialization, which stored games rely on to stay openable.
@@ -117,34 +111,20 @@ extension PGNParser {
     /// holding only the flat `moves` list stops at that token instead. Use
     /// ``loadGame(from:maximumTreeNodes:)`` or ``parseMainLineSnapshot(from:pliesLimit:)``
     /// to learn that a game has such a token.
+    ///
+    /// Deprecated shim for `load(pgnGame, options: PGNLoadOptions(reportsLoss: false)).tree?.makeGame()`.
+    @available(*, deprecated, message: "Use load(_:options:) and PGNTree.makeGame()")
     public static func loadGame(from pgnGame: PGNGame) -> Game? {
-        try? materialize(
-            pgnGame,
-            maximumTreeNodes: maximumMoveTreeNodes,
-            rejectsUnparseableMainLine: false
-        )
+        load(pgnGame, options: PGNLoadOptions(reportsLoss: false)).tree?.makeGame()
     }
 
     /// Load with the compatibility behavior and report moves absent from its tree.
     /// Preserve the original text whenever this report indicates loss or uncertainty.
+    ///
+    /// Deprecated shim for `load(pgnGame)`, whose `report` holds the same facts.
+    @available(*, deprecated, message: "Use load(_:options:); its report holds the same facts")
     public static func loadGameWithReport(from pgnGame: PGNGame) -> PGNLenientLoadReport? {
-        let accounting = PGNLoadAccounting()
-        accounting.notices = pgnGame.notices
-        guard let game = try? materialize(pgnGame, maximumTreeNodes: maximumMoveTreeNodes,
-                                          rejectsUnparseableMainLine: false, accounting: accounting) else { return nil }
-        return PGNLenientLoadReport(game: game, diagnostics: pgnGame.diagnostics, notices: accounting.notices, firstAnnotationsByNodeID: accounting.firstAnnotationsByNodeID, imputedMoves: [], droppedMoveTokens: accounting.dropped,
-            uncarriedText: accounting.uncarried, leadingComments: accounting.leading, headCommentsMovedToBranchPoint: accounting.headComments,
-            hasUnterminatedBraceComment: pgnGame.diagnostics.contains(.unterminatedBraceComment),
-            mainLineDiffersFromSnapshot: mainLineDiffers(pgnGame, game: game),
-            exceedsExportVariationDepth: exceedsExportDepth(game),
-            hasUnrecognizedSetupTag: pgnGame.tags.orderedKeys.contains { $0 != "FEN" && $0.uppercased() == "FEN" },
-            hasInconsistentMoveNumbers: pgnGame.hasInconsistentMoveNumbers,
-            variationOrder: accounting.order, hasUncertainVariationPlacement: accounting.uncertain,
-            oversizedRecordsSkipped: pgnGame.recordDiagnostics.reduce(0) { count, diagnostic in
-                switch diagnostic {
-                case .oversizedRecordsSkipped(let skipped, _): return max(count, skipped)
-                }
-            })
+        lenientReport(load(pgnGame))
     }
 
     /// Opt in to conservative main-line repair. An unreadable token is replaced
@@ -154,86 +134,16 @@ extension PGNParser {
     /// An imputation is a reading for display, never to be stored. A stray
     /// well-formed move or a legally corrupted move can yield a wrong unique
     /// reading, for example `...19. Qd1 Qb3 20. Qb1 Nc3` with an extra Qd1.
+    ///
+    /// Deprecated shim for `load` with `imputesUnreadableMainLineMoves`.
+    @available(*, deprecated, message: "Use load(_:options:) with imputesUnreadableMainLineMoves")
     public static func loadGameWithImputation(from pgnGame: PGNGame) -> PGNLenientLoadReport? {
-        let pgnGame = replayInput(pgnGame)
-        guard var position = startingPosition(for: pgnGame) else { return nil }
-        let flat = pgnGame.moveTokens.isEmpty
-        var tokens = flat ? pgnGame.moves.map { PGNToken.move($0) } : pgnGame.moveTokens
-        var indices: [Int] = []
-        var depth = 0
-        for (index, token) in tokens.enumerated() {
-            switch token {
-            case .variationStart: depth += 1
-            case .variationEnd: depth = max(0, depth - 1)
-            case .move(let san):
-                if depth == 0 && !isReportNoise(san) {
-                    indices.append(index)
-                    if indices.count > maximumMoveTreeNodes { return nil }
-                }
-            default: break
-            }
-        }
-        var imputed: [PGNImputedMove] = []
-        var ply = 0
-        for (offset, index) in indices.enumerated() {
-            guard case .move(let san) = tokens[index] else { continue }
-            let legal = MoveGenerator.legalMoves(for: position)
-            if let move = parseMove(readableMoveWord(san).san, in: position, legalMoves: legal) {
-                MoveGenerator.applyMoveUnchecked(&position, move)
-                ply += 1
-                continue
-            }
-            let cleaned = MoveAnnotation.extract(from: san).cleaned
-            guard (2...7).contains(cleaned.count), hasImputationShape(cleaned), let last = cleaned.last,
-                  ("1"..."8").contains(String(last)), indices.count - offset - 1 >= 2 else { break }
-            func tailReplays(_ start: Position) -> Bool {
-                var trial = start
-                for following in indices.dropFirst(offset + 1) {
-                    guard case .move(let next) = tokens[following],
-                          let move = parseMoveWord(next, in: trial) else { return false }
-                    MoveGenerator.applyMoveUnchecked(&trial, move)
-                }
-                return true
-            }
-            guard !tailReplays(position) else { break }
-            var survivors: [Move] = []
-            for candidate in legal {
-                var trial = position
-                MoveGenerator.applyMoveUnchecked(&trial, candidate)
-                if tailReplays(trial) { survivors.append(candidate) }
-                if survivors.count > 1 { break }
-            }
-            if survivors.count == 1, let move = survivors.first {
-                let notation = MoveGenerator.algebraicNotation(for: move, in: position, legalMoves: legal)
-                tokens[index] = .move(notation)
-                imputed.append(PGNImputedMove(originalToken: san, notation: notation, plyIndex: ply))
-                MoveGenerator.applyMoveUnchecked(&position, move)
-                ply += 1
-            } else {
-                // Without a unique replacement, later plies have no reliable board.
-                break
-            }
-        }
-        var repaired = pgnGame
-        if flat {
-            repaired.moves = tokens.compactMap { if case .move(let san) = $0 { return san }; return nil }
-        } else {
-            repaired.moveTokens = tokens
-        }
-        guard let report = loadGameWithReport(from: repaired) else { return nil }
-        guard report.droppedMoveTokens.isEmpty && !report.mainLineDiffersFromSnapshot else {
-            return loadGameWithReport(from: pgnGame)
-        }
-        return PGNLenientLoadReport(game: report.game, diagnostics: report.diagnostics, notices: report.notices, firstAnnotationsByNodeID: report.firstAnnotationsByNodeID, imputedMoves: imputed,
-            droppedMoveTokens: report.droppedMoveTokens,
-            uncarriedText: report.uncarriedText, leadingComments: report.leadingComments, headCommentsMovedToBranchPoint: report.headCommentsMovedToBranchPoint,
-            hasUnterminatedBraceComment: report.hasUnterminatedBraceComment,
-            mainLineDiffersFromSnapshot: report.mainLineDiffersFromSnapshot,
-            exceedsExportVariationDepth: report.exceedsExportVariationDepth,
-            hasUnrecognizedSetupTag: report.hasUnrecognizedSetupTag,
-            hasInconsistentMoveNumbers: report.hasInconsistentMoveNumbers,
-            variationOrder: report.variationOrder, hasUncertainVariationPlacement: report.hasUncertainVariationPlacement,
-            oversizedRecordsSkipped: report.oversizedRecordsSkipped)
+        lenientReport(load(pgnGame, options: PGNLoadOptions(imputesUnreadableMainLineMoves: true)))
+    }
+
+    private static func lenientReport(_ result: PGNLoadResult) -> PGNLenientLoadReport? {
+        guard let tree = result.tree, let report = result.report else { return nil }
+        return PGNLenientLoadReport(tree: tree, report: report)
     }
 
     static func hasImputationShape(_ token: String) -> Bool {
@@ -249,17 +159,19 @@ extension PGNParser {
     /// as ``PGNDiagnostic/moveTreeNodeLimitExceeded(maximumNodes:)`` and a
     /// main-line token it cannot play as
     /// ``PGNDiagnostic/unparseableMainlineMove(san:plyIndex:)``, the same
-    /// diagnostic the snapshot path reports. No partial game escapes: the local
-    /// tree is released as the error unwinds.
+    /// diagnostic the snapshot path reports. No partial game escapes.
+    ///
+    /// Deprecated shim for `load` with `maximumTreeNodes` and `rejectsUnparseableMainLine`.
+    @available(*, deprecated, message: "Use load(_:options:) with maximumTreeNodes and rejectsUnparseableMainLine; read treeError")
     public static func loadGame(
         from pgnGame: PGNGame,
         maximumTreeNodes: Int
     ) throws -> Game {
-        try materialize(
-            pgnGame,
-            maximumTreeNodes: maximumTreeNodes,
-            rejectsUnparseableMainLine: true
-        )
+        let result = load(pgnGame, options: PGNLoadOptions(maximumTreeNodes: maximumTreeNodes,
+                                                           rejectsUnparseableMainLine: true, reportsLoss: false))
+        if let error = result.treeError { throw error }
+        // A requested tree always yields a tree or an error.
+        return result.tree!.makeGame()
     }
 
     // The compatibility loader also skips these unplayable main-line words.
@@ -279,330 +191,14 @@ extension PGNParser {
             || cleaned == "1/2" || cleaned == "½-½"
     }
 
-    private static func isNumberedEllipsis(_ word: String) -> Bool {
+    static func isNumberedEllipsis(_ word: String) -> Bool {
         guard word.last == "…" else { return false }
         let number = word.dropLast()
         return !number.isEmpty && number.allSatisfy { $0.isASCII && $0.isNumber }
     }
 
-    private static func mainLineDiffers(_ input: PGNGame, game: Game) -> Bool {
-        let input = replayInput(input)
-        var position = game.startPosition
-        var moves: [Move] = []
-        var depth = 0
-        let tokens = input.moveTokens.isEmpty ? input.moves.map { PGNToken.move($0) } : input.moveTokens
-        for token in tokens {
-            switch token {
-            case .variationStart: depth += 1
-            case .variationEnd: depth = max(0, depth - 1)
-            case .move(let san) where depth == 0 && !isReportNoise(san):
-                guard let move = parseMoveWord(san, in: position) else { return true }
-                moves.append(move)
-                MoveGenerator.applyMoveUnchecked(&position, move)
-            default: break
-            }
-        }
-        return moves != game.mainLine.map(\.move)
-    }
-
-    private static func exceedsExportDepth(_ game: Game) -> Bool {
-        var pending: [([MoveNode], Int)] = [(game.rootChildren, 0)]
-        while let (children, depth) = pending.popLast() {
-            if children.count > 1 {
-                if depth + 1 >= PGNExporter.maxVariationDepth { return true }
-                for node in children.dropFirst() { pending.append(([node], depth + 1)) }
-            }
-            if let first = children.first { pending.append((first.children, depth)) }
-        }
-        return false
-    }
-
-    private static func materialize(
-        _ pgnGame: PGNGame,
-        maximumTreeNodes: Int,
-        rejectsUnparseableMainLine: Bool,
-        accounting: PGNLoadAccounting? = nil
-    ) throws -> Game {
-        let pgnGame = replayInput(pgnGame)
-        // A non-positive node budget admits no tree at all; surface it as a
-        // catchable diagnostic rather than trapping a public throwing API.
-        guard maximumTreeNodes > 0 else {
-            throw PGNDiagnostic.moveTreeNodeLimitExceeded(maximumNodes: maximumTreeNodes)
-        }
-        let game = Game()
-
-        // Share the snapshot parser's FEN interpretation so the two public PGN
-        // paths cannot drift on empty, valid, or invalid setup tags.
-        guard let startPosition = startingPosition(for: pgnGame) else {
-            throw PGNDiagnostic.invalidFEN(pgnGame.tags["FEN"] ?? "")
-        }
-        if pgnGame.tags["FEN"]?.isEmpty == false {
-            guard game.loadFEN(startPosition.fen) else {
-                throw PGNDiagnostic.invalidFEN(pgnGame.tags["FEN"] ?? "")
-            }
-        }
-
-        if pgnGame.moveTokens.isEmpty {
-            var materializedNodeCount = 0
-            for (index, san) in pgnGame.moves.enumerated() {
-                if isMoveTextNoise(MoveAnnotation.extract(from: san).cleaned) { continue }
-                let word = readableMoveWord(san)
-                guard let move = parseMove(word.san, in: game.position) else {
-                    if rejectsUnparseableMainLine {
-                        throw PGNDiagnostic.unparseableMainlineMove(
-                            san: MoveAnnotation.extract(from: san).cleaned,
-                            plyIndex: materializedNodeCount
-                        )
-                    }
-                    accounting?.dropped.append(contentsOf: pgnGame.moves[index...].filter {
-                        !isReportNoise($0)
-                    })
-                    return game
-                }
-                guard materializedNodeCount < maximumTreeNodes else {
-                    throw PGNDiagnostic.moveTreeNodeLimitExceeded(
-                        maximumNodes: maximumTreeNodes
-                    )
-                }
-                if word.altered || isInferredPawnCapture(word.san, move, includingPawnPrefix: false) { accounting?.uncarried.append(san) }
-                if isInferredPawnCapture(word.san, move) {
-                    accounting?.notices.append(.inferredPawnCapture(san: san, plyIndex: materializedNodeCount))
-                }
-                game.applyMoveFromPGN(move)
-                if let node = game.currentNode {
-                    let annotation = MoveAnnotation.extract(from: word.san).annotation ?? word.nag.flatMap(MoveAnnotation.from(nag:))
-                    accounting?.record(annotation, for: node)
-                    if word.altered, let annotation { node.annotation = annotation }
-                }
-                materializedNodeCount += 1
-            }
-        } else {
-            let decision = variationDecision(tokens: pgnGame.moveTokens, offsets: pgnGame.variationWrittenOffsets,
-                                             start: startPosition)
-            accounting?.order = decision.order
-            accounting?.uncertain = decision.uncertain
-            try buildTree(
-                game: game,
-                order: decision.order,
-                nestedMoves: decision.nestedMoves,
-                tokens: pgnGame.moveTokens,
-                maximumNodes: maximumTreeNodes,
-                rejectsUnparseableMainLine: rejectsUnparseableMainLine,
-                accounting: accounting
-            )
-        }
-
-        return game
-    }
-
-    private static func buildTree(
-        game: Game,
-        order: PGNVariationOrder,
-        nestedMoves: Set<Int>,
-        tokens: [PGNToken],
-        maximumNodes: Int,
-        rejectsUnparseableMainLine: Bool,
-        accounting: PGNLoadAccounting?
-    ) throws {
-        var nodeStack: [MoveNode?] = [nil]
-        // Parallel to `nodeStack`: the frame's next move continues a line whose
-        // alternatives were read first.
-        var continuationIsPending = [false]
-        var frameHasMove = [false]
-        var materializedNodeCount = 0
-        // Open parentheses in the variation being abandoned, its own included.
-        // Its own close still reaches the switch, to pop its frame.
-        var abandonedDepth = 0
-        var skippedDepth = 0
-        var sawNonComment = false
-
-        for (tokenIndex, token) in tokens.enumerated() {
-            if case .comment = token {} else { sawNonComment = true }
-            if skippedDepth > 0 {
-                if case .move(let san) = token, !isReportNoise(san) { accounting?.dropped.append(san) }
-                if case .variationStart = token { skippedDepth += 1 }
-                if case .variationEnd = token { skippedDepth -= 1 }
-                continue
-            }
-            if abandonedDepth > 0 {
-                switch token {
-                case .comment(let text) where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty: accounting?.uncarried.append(text)
-                case .nag(let n): accounting?.uncarried.append("$\(n)")
-                case .move(let san) where isReportNoise(san): accounting?.uncarried.append(san)
-                default: break
-                }
-                if case .move(let san) = token, !isReportNoise(san) {
-                    accounting?.dropped.append(san)
-                }
-                if case .variationStart = token { abandonedDepth += 1 }
-                if case .variationEnd = token { abandonedDepth -= 1 }
-                if abandonedDepth > 0 { continue }
-            }
-            switch token {
-            case .move(let san):
-                if isReportNoise(san) {
-                    let (cleanedSan, annotation) = MoveAnnotation.extract(from: san)
-                    let glyphWords: Set<String> = ["=", "+=", "=+", "+/=", "=/+", "+/-", "-/+", "+-", "-+", "∞", "±", "∓", "⩲", "⩱", "□", "N", "D"]
-                    if glyphWords.contains(san) || (cleanedSan.isEmpty && annotation != nil) || (nodeStack.count > 1 && !san.isEmpty && san.allSatisfy { $0.isASCII && $0.isNumber }) || isNumberedEllipsis(san) { accounting?.uncarried.append(san) }
-                    continue
-                }
-                let word = readableMoveWord(san)
-                let (cleanedSan, writtenAnnotation) = MoveAnnotation.extract(from: word.san)
-                let annotation = writtenAnnotation ?? word.nag.flatMap(MoveAnnotation.from(nag:))
-                let currentPos: Position
-                if let last = nodeStack.last, let node = last {
-                    currentPos = node.positionAfter
-                } else {
-                    currentPos = game.startPosition
-                }
-                // Generate the legal-move list ONCE and thread it into both the
-                // SAN parse and the canonical-notation derivation.
-                let legal = MoveGenerator.legalMoves(for: currentPos)
-                guard let move = parseMove(cleanedSan, in: currentPos, legalMoves: legal) else {
-                    if !isReportNoise(san) { accounting?.dropped.append(san) }
-                    // The rest of a variation depends on the move it could not
-                    // read, so replaying it would invent a line.
-                    if nodeStack.count > 1 {
-                        abandonedDepth = 1
-                    } else if rejectsUnparseableMainLine {
-                        throw PGNDiagnostic.unparseableMainlineMove(
-                            san: cleanedSan,
-                            plyIndex: (nodeStack.last??.plyIndex ?? -1) + 1
-                        )
-                    }
-                    continue
-                }
-
-                if word.altered || isInferredPawnCapture(cleanedSan, move, includingPawnPrefix: false) { accounting?.uncarried.append(san) }
-
-                let parentNode = nodeStack.last ?? nil
-                let siblings = parentNode?.children ?? game.rootChildren
-                let ply = (parentNode?.plyIndex ?? -1) + 1
-                if isInferredPawnCapture(cleanedSan, move) {
-                    accounting?.notices.append(.inferredPawnCapture(san: san, plyIndex: ply))
-                }
-                defer {
-                    if continuationIsPending[continuationIsPending.count - 1] {
-                        continuationIsPending[continuationIsPending.count - 1] = false
-                        if let parentNode, let placed = nodeStack[nodeStack.count - 1],
-                           let index = parentNode.children.firstIndex(where: { $0 === placed }) {
-                            parentNode.children.insert(parentNode.children.remove(at: index), at: 0)
-                        }
-                    }
-                }
-
-                frameHasMove[frameHasMove.count - 1] = true
-                if let existing = siblings.first(where: { $0.move == move }) {
-                    accounting?.record(annotation, for: existing)
-                    if let annotation, let old = existing.annotation, old != annotation { accounting?.uncarried.append(san) }
-                    if let annotation { existing.annotation = annotation }
-                    nodeStack[nodeStack.count - 1] = existing
-                } else {
-                    guard materializedNodeCount < maximumNodes else {
-                        throw PGNDiagnostic.moveTreeNodeLimitExceeded(
-                            maximumNodes: maximumNodes
-                        )
-                    }
-                    let notation = MoveGenerator.algebraicNotation(for: move, in: currentPos, legalMoves: legal)
-                    let newNode = MoveNode(move: move, notation: notation, positionBefore: currentPos, parent: parentNode, plyIndex: ply, annotation: annotation)
-                    accounting?.record(annotation, for: newNode)
-                    if let parent = parentNode {
-                        parent.children.append(newNode)
-                    } else {
-                        game.rootChildren.append(newNode)
-                    }
-                    nodeStack[nodeStack.count - 1] = newNode
-                    materializedNodeCount += 1
-                }
-
-            case .nag(let number):
-                let node = nodeStack.last ?? nil
-                let mapped = MoveAnnotation.from(nag: number)
-                if mapped == nil || node == nil || !frameHasMove[frameHasMove.count - 1] || (node?.annotation != nil && node?.annotation != mapped) {
-                    accounting?.uncarried.append("$\(number)")
-                }
-                if let annotation = MoveAnnotation.from(nag: number),
-                   let last = nodeStack.last, let currentNode = last {
-                    accounting?.record(annotation, for: currentNode)
-                    currentNode.annotation = annotation
-                }
-
-            case .variationStart:
-                if nodeStack.count > maximumVariationDepth {
-                    skippedDepth = 1
-                    continue
-                }
-                let currentNode = nodeStack.last ?? nil
-                let branchPoint = currentNode?.parent
-                if nestedMoves.contains(tokenIndex) && order == .alternativesBeforeContinuation {
-                    continuationIsPending[continuationIsPending.count - 1] = true
-                    nodeStack.append(currentNode)
-                } else {
-                    nodeStack.append(branchPoint)
-                }
-                continuationIsPending.append(false)
-                frameHasMove.append(false)
-
-            case .variationEnd:
-                if nodeStack.count > 1 {
-                    nodeStack.removeLast()
-                    continuationIsPending.removeLast()
-                    frameHasMove.removeLast()
-                }
-
-            case .comment(let text):
-                let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let accounting, !trimmedText.isEmpty {
-                    if let node = nodeStack.last ?? nil {
-                        let parsed = parseEngineComment(trimmedText)
-                        let atHead = nodeStack.count > 1 && !frameHasMove[frameHasMove.count - 1]
-                        if atHead {
-                            if parsed.eval != nil || parsed.bestMove != nil || parsed.clockSeconds != nil {
-                                accounting.uncarried.append(text)
-                            } else { accounting.headComments += 1 }
-                        }
-                        if commentLosesText(trimmedText, node: node) { accounting.uncarried.append(text) }
-                    } else {
-                        accounting.uncarried.append(text)
-                        let parsed = parseEngineComment(trimmedText)
-                        if !sawNonComment && parsed.eval == nil && parsed.bestMove == nil {
-                            accounting.leading.append(text)
-                        }
-                    }
-                }
-                if let last = nodeStack.last, let currentNode = last {
-                    let trimmed = text.trimmingCharacters(in: .whitespaces)
-                    if !trimmed.isEmpty {
-                        let parsed = Self.parseEngineComment(trimmed)
-                        if let eval = parsed.eval { currentNode.engineEval = eval }
-                        if let best = parsed.bestMove {
-                            if let uci = UCIParser.sanToUCI(best, in: currentNode.positionBefore) {
-                                currentNode.engineBestMoveUCI = uci
-                            } else {
-                                currentNode.engineBestMoveUCI = best
-                            }
-                        }
-                        if let clock = parsed.clockSeconds { currentNode.clockSeconds = clock }
-                        if let userComment = parsed.comment {
-                            if let existing = currentNode.comment {
-                                currentNode.comment = existing + " " + userComment
-                            } else {
-                                currentNode.comment = userComment
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let mainLine = game.mainLine
-        if let lastNode = mainLine.last {
-            game.navigateToNode(lastNode)
-        }
-    }
-
     // Mirrors the comment reader only for loss accounting; it never changes what it reads.
-    private static func commentLosesText(_ text: String, node: MoveNode) -> Bool {
+    static func commentLosesText(_ text: String, node: PGNTree.Node) -> Bool {
         func matches(_ value: String, _ pattern: String) -> Bool {
             value.range(of: pattern, options: .regularExpression) != nil
         }
@@ -634,87 +230,6 @@ extension PGNParser {
         if count("[%eval") > 0, let tagged = parsed.eval, evals.contains(where: { $0 != tagged }) { return true }
         return false
     }
-
-    private static func variationDecision(tokens: [PGNToken], offsets: [Int: Int], start: Position)
-        -> (order: PGNVariationOrder, uncertain: Bool, nestedMoves: Set<Int>) {
-        // Only lines with moves at their own level can change placement.
-        var stack: [(index: Int, hasMove: Bool)] = []
-        var nested: [Int] = []
-        var moveCount = 0
-        for (index, token) in tokens.enumerated() {
-            switch token {
-            case .variationStart:
-                if stack.count >= maximumVariationDepth { return (.standard, true, []) }
-                stack.append((index, false))
-            case .variationEnd:
-                if let line = stack.popLast(), line.hasMove, stack.count >= 1 { nested.append(line.index) }
-            case .move(let san):
-                if !isReportNoise(san) {
-                    moveCount += 1
-                    if !stack.isEmpty { stack[stack.count - 1].hasMove = true }
-                }
-            default: break
-            }
-        }
-        // Also account for unclosed lines without making malformed input expensive.
-        for (depth, line) in stack.enumerated() where depth >= 1 && line.hasMove { nested.append(line.index) }
-        guard !nested.isEmpty else { return (.standard, false, []) }
-        guard moveCount <= maximumMoveTreeNodes else { return (.standard, true, Set(nested)) }
-        let active = Set(nested)
-        struct Frame {
-            var position: Position
-            var before: Position
-            var pending = false
-        }
-        func replay(old: Bool) -> Bool {
-            var frames = [Frame(position: start, before: start)]
-            for (index, token) in tokens.enumerated() {
-                switch token {
-                case .move(let san):
-                    let cleaned = MoveAnnotation.extract(from: san).cleaned
-                    if isReportNoise(san) { continue }
-                    let i = frames.count - 1
-                    guard let move = parseMoveWord(cleaned, in: frames[i].position) else { return false }
-                    frames[i].before = frames[i].position
-                    MoveGenerator.applyMoveUnchecked(&frames[i].position, move)
-                    frames[i].pending = false
-                case .variationStart:
-                    let i = frames.count - 1
-                    let useOld = old && frames.count >= 2 && active.contains(index)
-                    let position = useOld ? frames[i].position : frames[i].before
-                    if useOld { frames[i].pending = true }
-                    frames.append(Frame(position: position, before: position))
-                case .variationEnd:
-                    if frames.count > 1 {
-                        if frames.last!.pending { return false }
-                        frames.removeLast()
-                    }
-                default: break
-                }
-            }
-            return !frames.contains(where: { $0.pending })
-        }
-        let standard = replay(old: false)
-        let old = replay(old: true)
-        let written = nested.compactMap { offsets[$0] }
-        let allZero = !written.isEmpty && written.allSatisfy { $0 == 0 }
-        let allOne = !written.isEmpty && written.allSatisfy { $0 == 1 }
-        let order: PGNVariationOrder
-        var uncertain = false
-        if allZero { order = .standard }
-        else if allOne { order = old ? .alternativesBeforeContinuation : .standard }
-        else if old && !standard { order = .alternativesBeforeContinuation }
-        else {
-            order = .standard
-            uncertain = old && standard
-        }
-        if written.contains(where: { (order == .standard && $0 == 1) ||
-                                     (order == .alternativesBeforeContinuation && $0 == 0) }) {
-            uncertain = true
-        }
-        return (order, uncertain, active)
-    }
-
 }
 
 // MARK: - PGN Exporter (Game-tree part)
@@ -803,7 +318,7 @@ extension PGNExporter {
     /// variations to depths the call stack can't handle. Past the cap
     /// we emit a balanced sentinel comment and stop descending into
     /// that branch — the rest of the document still exports cleanly.
-    fileprivate static let maxVariationDepth = 64
+    static let maxVariationDepth = 64
 
     /// Loops down the main line rather than recursing: a line can be
     /// `maximumMoveTreeNodes` long, and exports run on background threads with

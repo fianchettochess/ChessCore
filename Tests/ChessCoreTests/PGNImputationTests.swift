@@ -77,5 +77,9 @@ final class PGNImputationTests: XCTestCase {
         var input = PGNGame()
         input.moves = Array(repeating: "Zz8", count: PGNParser.maximumMoveTreeNodes + 1)
         XCTAssertNil(PGNParser.loadGameWithImputation(from: input))
+        // The refusal says why: a requested tree is never missing without an error.
+        let result = PGNParser.load(input, options: PGNLoadOptions(imputesUnreadableMainLineMoves: true))
+        XCTAssertNil(result.tree)
+        XCTAssertEqual(result.treeError, .moveTreeNodeLimitExceeded(maximumNodes: PGNParser.maximumMoveTreeNodes))
     }
 }

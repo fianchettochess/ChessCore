@@ -414,7 +414,7 @@ public final class Game {
     }
 
     public func loadPGNGame(_ pgnGame: PGNGame) -> Bool {
-        guard let loaded = PGNParser.loadGame(from: pgnGame) else { return false }
+        guard let loaded = PGNParser.load(pgnGame, options: PGNLoadOptions(reportsLoss: false)).tree?.makeGame() else { return false }
         startPosition = loaded.startPosition
         position = loaded.position
         rootChildren = loaded.rootChildren
@@ -443,6 +443,17 @@ public final class Game {
         currentNode = restored.currentNode
         loadedTags = restored.loadedTags
         bumpTreeMutation()
+    }
+
+    /// Install a tree loaded from PGN, at the end of its main line.
+    /// `treeMutations` repeats the bumps the live loaders made while building it.
+    func adoptLoadedTree(start: Position, roots: [MoveNode], current: MoveNode?, treeMutations: Int) {
+        startPosition = start
+        rootChildren = roots
+        currentNode = current
+        position = current?.positionAfter ?? start
+        loadedTags = nil
+        treeMutationCount &+= treeMutations
     }
 
     public func loadFEN(_ fen: String) -> Bool {

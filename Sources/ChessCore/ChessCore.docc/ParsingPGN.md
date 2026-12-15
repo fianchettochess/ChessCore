@@ -9,8 +9,11 @@ ChessCore's PGN support is divided into several cooperating types:
 
 - ``PGNGame`` — one parsed game: ordered tags, the mainline SAN list, the raw
   token stream, and the result.
-- ``PGNParser`` — tokenize, parse multi-game text, replay a mainline into a
-  `Sendable` snapshot, and parse a single SAN move against a position.
+- ``PGNParser`` — tokenize, parse multi-game text, load a game in one pass
+  (``PGNParser/load(_:options:)``), and parse a single SAN move against a
+  position.
+- ``PGNTree`` and ``PGNLoadReport`` — the `Sendable` move tree a load builds,
+  and what rewriting the stored text would lose.
 - ``PGNExporter`` — serialize a game's tokens back to movetext.
 - ``PGNToken`` — the token alphabet (move / variation / comment / NAG).
 - ``PGNDiagnostic`` — structured input issues that lenient parsing cannot
@@ -49,9 +52,8 @@ Records whose movetext exceeds 8 MiB are skipped whole. Use
 ``PGNParser/parseCounted(_:)`` when an import needs to detect those omissions:
 `oversizedRecordsSkipped` gives the count, and `firstRecordSkipped` indicates
 that a skipped record preceded the first returned game. `parse(_:)` returns only
-the surviving games. The string overload of `loadGame(from:)` returns `nil`
-when the first record was skipped; a later skipped record does not prevent it
-from loading the first game.
+the surviving games. Check `firstRecordSkipped` before loading the first game;
+a later skipped record does not prevent loading it.
 
 Bracketed note lines can remain in movetext instead of starting a new record;
 a preceding blank line still starts a record. A valid unquoted FEN tag is read
@@ -81,7 +83,8 @@ To follow the game move by move with full positions, replay it into a
 ``MainLineMoveSnapshot``:
 
 ```swift
-let line: ParsedMainLine = PGNParser.parseMainLineSnapshot(from: game)
+let loaded = PGNParser.load(game, options: PGNLoadOptions(buildsTree: false, mainLinePliesLimit: .max))
+let line: ParsedMainLine = loaded.mainLine!
 
 guard line.diagnostics.isEmpty else {
     // Invalid FEN or SAN fails closed: no partial/desynchronised moves escape.
@@ -105,7 +108,7 @@ A file-less pawn move such as the last `d5` in `1. e4 d5 2. d5` still
 replays as `exd5`. The snapshot's `notices` reports
 `.inferredPawnCapture(san: "d5", plyIndex: 2)` without dropping moves or
 changing the input tokens. Ply indices start at zero relative to the game's
-start position. `loadGameWithReport` carries the same ``PGNLoadNotice`` values
+start position. ``PGNLoadReport`` carries the same ``PGNLoadNotice`` values
 in `notices`, including captures inferred in variations; the main-line snapshot
 only reports its replayed prefix. Notices never mean a game is unusable and must
 not exclude it from mining, scoring, or autosave. `PGNGame.notices` defaults to
@@ -148,29 +151,56 @@ parse can run on a detached task and the result returned to the UI:
 
 ```swift
 let snapshot = await Task.detached(priority: .userInitiated) {
-    PGNParser.mainLineSnapshot(fromMoveText: rawMoveText)
+    var game = PGNGame()
+    game.moveTokens = PGNParser.tokenize(rawMoveText)
+    return PGNParser.load(game, options: PGNLoadOptions(buildsTree: false, mainLinePliesLimit: .max)).mainLine!
 }.value
 ```
 
-## Materialize a live move tree
+## Load a game in one pass
 
-``PGNParser``'s `loadGame(from:)` overloads build a live ``Game`` and apply the
-default whole-tree node budget, including variations. They are lenient, so
-stored games stay openable: a main-line token that cannot be played is passed
-over without a diagnostic. Code that needs a specific budget and an explicit
-failure reason can use
-``PGNParser/loadGame(from:maximumTreeNodes:)``:
+``PGNParser/load(_:options:)`` reads everything a caller needs from one game
+in a single pass over its tokens: the move tree as a `Sendable` ``PGNTree``,
+the ``PGNLoadReport`` of what rewriting the stored text would lose, and, when
+``PGNLoadOptions/mainLinePliesLimit`` is set, the ``ParsedMainLine`` snapshot.
+Ask for all of them at once rather than loading the same text twice.
 
 ```swift
-do {
-    let game = try PGNParser.loadGame(from: parsedGame, maximumTreeNodes: 10_000)
-    // Use game.
-} catch PGNDiagnostic.moveTreeNodeLimitExceeded(let maximumNodes) {
-    print("PGN tree exceeds the \(maximumNodes)-node budget")
-} catch PGNDiagnostic.unparseableMainlineMove(let san, let plyIndex) {
-    print("Could not read \(san) at ply \(plyIndex)")
+let result = PGNParser.load(parsedGame, options: PGNLoadOptions(mainLinePliesLimit: .max))
+if let tree = result.tree, let report = result.report {
+    let game = tree.makeGame()          // a live Game, at the end of the main line
+    if report.canReplaceStoredText {
+        // Safe to store PGNExporter.export(game:tags:) in place of the text.
+    }
 }
 ```
+
+The tree is lenient by default, so stored games stay openable: a main-line
+token that cannot be played is passed over and listed in
+``PGNLoadReport/droppedMoveTokens``. Code that needs a specific budget and an
+explicit failure reason sets ``PGNLoadOptions/maximumTreeNodes`` and
+``PGNLoadOptions/rejectsUnparseableMainLine`` and reads `treeError`:
+
+```swift
+let strict = PGNParser.load(parsedGame, options: PGNLoadOptions(
+    maximumTreeNodes: 10_000, rejectsUnparseableMainLine: true, reportsLoss: false))
+switch strict.treeError {
+case .moveTreeNodeLimitExceeded(let maximumNodes)?:
+    print("PGN tree exceeds the \(maximumNodes)-node budget")
+case .unparseableMainlineMove(let san, let plyIndex)?:
+    print("Could not read \(san) at ply \(plyIndex)")
+default:
+    break
+}
+```
+
+``PGNTree/gameTreeSnapshot()`` gives the ``GameTreeSnapshot`` that capturing
+the live game would, without building it.
+
+`loadGame(from:)`, `loadGameWithReport(from:)`, `loadGameWithImputation(from:)`,
+`loadGame(from:maximumTreeNodes:)`, `parseMainLineSnapshot(from:pliesLimit:)`
+and `mainLineSnapshot(fromMoveText:pliesLimit:)` are deprecated shims over
+`load(_:options:)` and return exactly what they did before.
 
 ## Parse a single move
 

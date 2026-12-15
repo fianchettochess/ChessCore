@@ -17,6 +17,13 @@ Target version: 0.18.0 (removals are breaking under `0.x`).
 
 ### Added
 
+- `PGNParser.load(_:options:)`: one pass over a game's tokens builds the move
+  tree (`PGNTree`, a flat `Sendable` value), the loss report (`PGNLoadReport`)
+  and, on request, the main-line snapshot (`ParsedMainLine`). `PGNTree` projects
+  to a live `Game` (`makeGame()`) and to a `GameTreeSnapshot`
+  (`gameTreeSnapshot()`). `PGNLenientLoadReport.report` exposes the same facts
+  keyed by node index. Outputs of every existing entry point are unchanged
+  (pinned by a literal golden corpus).
 - `PlacementSearch`: the pruned, deepenable breadth-first search behind
   `Game.reconcilePath(from:toPlacementOf:maxPly:)`, public so callers can
   deepen several start positions in cost order.
@@ -28,9 +35,24 @@ Target version: 0.18.0 (removals are breaking under `0.x`).
   it in time; results are unchanged (shortest path, first in move-generation
   order among equals).
 - `pieceTypeFromChar` is now internal.
+- A load reads its tree, report and main line in one walk of the tokens. Nested
+  variations no longer cost two extra placement replays, and the report no
+  longer replays the main line again. A parenthesized promotion read for a
+  snapshot still takes a second walk for its 0.17.1 diagnostics.
+- `PGNLenientLoadReport`'s fact properties are now computed from `report`
+  (read-only, as before); its internal memberwise initializer is gone.
+- `PGNImputedMove` is `Sendable`.
 - `Package.swift` no longer declares `swift-docc-plugin`, so resolving
   ChessCore no longer fetches its dependency chain. Build the API docs with the
   steps in `docs-site/docs/installation.md`.
+
+### Deprecated
+
+- `PGNParser.loadGame(from:)` (both overloads), `loadGameWithReport(from:)`,
+  `loadGameWithImputation(from:)`, `loadGame(from:maximumTreeNodes:)`,
+  `parseMainLineSnapshot(from:pliesLimit:)` and
+  `mainLineSnapshot(fromMoveText:pliesLimit:)`: use `load(_:options:)`. They
+  remain for this minor and return what they did before.
 
 ### Removed
 
